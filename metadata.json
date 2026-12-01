@@ -1,0 +1,6 @@
+{
+  "name": "포천시 SNS 서포터즈 심사 관리 시스템",
+  "description": "포천시 SNS 서포터즈 지원자의 제출 PDF 및 SNS 콘텐츠를 열람하고 5명의 심사위원이 독립적으로 정성평가 점수를 입력·집계하는 웹 기반 심사 관리 시스템",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
