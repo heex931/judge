@@ -252,11 +252,47 @@ function detectPlatform(rawUrl: string): string {
   }
 }
 
+const IGNORED_DOMAIN_SUFFIXES = [
+  'microsoft.com',
+  'adobe.com',
+  'w3.org',
+  'w3c.org',
+  'openxmlformats.org',
+  'purl.org',
+  'aiim.org',
+  'pdfa.org',
+  'hancom.com',
+  'iptc.org',
+  'xml.org',
+  'color.org',
+  'iec.ch',
+  'iso.org',
+  'dublincore.org',
+  'oasis-open.org',
+  'verypdf.com',
+  'foxitsoftware.com',
+  'ghostscript.com',
+  'libreoffice.org',
+  'documentfoundation.org',
+  'apache.org',
+  'iana.org',
+  'ietf.org',
+  'xmlns.com',
+  'example.com',
+  'localhost',
+];
+
+function isIgnoredMetadataHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.+$/, '');
+  if (host.startsWith('schemas.')) return true;
+  return IGNORED_DOMAIN_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+
 function normalizeCandidateUrl(raw: string): string | null {
   let candidate = raw.trim();
   // Strip common enclosing/trailing punctuation and CJK punctuation
-  candidate = candidate.replace(/^[(<[{"'「『]+/, '');
-  candidate = candidate.replace(/[)>\]}"'.,;:!?」』※·]+$/, '');
+  candidate = candidate.replace(/^[(<[{"'「『【〔〈《•·▶▷※-]+/, '');
+  candidate = candidate.replace(/[)>\]}"'.,;:!?」』】〕〉》※·]+$/, '');
   if (!candidate) return null;
 
   if (!/^https?:\/\//i.test(candidate)) {
@@ -267,16 +303,8 @@ function normalizeCandidateUrl(raw: string): string | null {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (!parsed.hostname || !parsed.hostname.includes('.')) return null;
-    // Ignore bare homepages of obvious non-content schemas/xml namespaces
-    const lowerHost = parsed.hostname.toLowerCase();
-    if (
-      lowerHost === 'schemas.openxmlformats.org' ||
-      lowerHost === 'www.w3.org' ||
-      lowerHost === 'purl.org' ||
-      lowerHost === 'ns.adobe.com'
-    ) {
-      return null;
-    }
+    if (isIgnoredMetadataHost(parsed.hostname)) return null;
+    if (/\.(?:xsd|dtd|rdf|xml|icc)$/i.test(parsed.pathname)) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -2252,12 +2280,22 @@ app.post('/api/admin/applicants/:id/extract-urls', requireAuth, requireAdmin, as
       const safePath = resolveSafeUploadPath(t.filename);
       if (!safePath || !fs.existsSync(safePath)) continue;
       scannedDocs.push(t.label);
-      try {
-        const buf = fs.readFileSync(safePath);
-        const urls = await extractUrlsFromPdfBuffer(buf);
-        combined.push(...urls);
-      } catch (scanErr) {
-        console.error('Server PDF scan warning:', scanErr);
+    }
+
+    // Prefer browser's section-scoped extraction ("포천시 관련 콘텐츠 1건 제출" table);
+    // fall back to server-side extraction only if client found nothing.
+    if (combined.length === 0) {
+      for (const t of targets) {
+        if (!t.filename) continue;
+        const safePath = resolveSafeUploadPath(t.filename);
+        if (!safePath || !fs.existsSync(safePath)) continue;
+        try {
+          const buf = fs.readFileSync(safePath);
+          const urls = await extractUrlsFromPdfBuffer(buf);
+          combined.push(...urls);
+        } catch (scanErr) {
+          console.error('Server PDF scan warning:', scanErr);
+        }
       }
     }
 

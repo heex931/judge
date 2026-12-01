@@ -1,5 +1,9 @@
-import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import {
+  detectPlatform,
+  normalizeCandidateUrl,
+  extractUrlsFromPdfArrayBuffer,
+} from './pdfUrlExtractor';
 import type {
   AdminApplicantItem,
   AdminDashboardStats,
@@ -15,13 +19,6 @@ import type {
   SnsContent,
   UserRole,
 } from '../types';
-
-if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/build/pdf.worker.min.mjs',
-    import.meta.url
-  ).toString();
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // IndexedDB-backed Standalone Engine (used automatically on static GitHub Pages)
@@ -242,134 +239,6 @@ function toAuthUser(u: LocalUser): AuthUser {
     judgeOrder: u.judgeOrder,
     isActive: u.isActive,
   };
-}
-
-function detectPlatform(rawUrl: string): string {
-  try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    if (host.includes('blog.naver.com') || host.includes('m.blog.naver.com') || host.includes('naver.me')) {
-      return '네이버 블로그';
-    }
-    if (host.includes('instagram.com') || host.includes('instagr.am')) {
-      return rawUrl.includes('/reel') ? '인스타그램 릴스' : '인스타그램 게시물';
-    }
-    if (host.includes('facebook.com') || host.includes('fb.watch') || host.includes('fb.com')) {
-      return '페이스북 게시물';
-    }
-    if (host.includes('youtube.com') || host.includes('youtu.be')) return '유튜브';
-    if (host.includes('tiktok.com')) return '틱톡';
-    return '웹페이지';
-  } catch {
-    return '웹페이지';
-  }
-}
-
-function normalizeCandidateUrl(raw: string): string | null {
-  let candidate = raw.trim();
-  candidate = candidate.replace(/^[(<[{"'「『]+/, '');
-  candidate = candidate.replace(/[)>\]}"'.,;:!?」』※·]+$/, '');
-  if (!candidate) return null;
-  if (!/^https?:\/\//i.test(candidate)) {
-    candidate = `https://${candidate}`;
-  }
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    if (!parsed.hostname || !parsed.hostname.includes('.')) return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
-async function extractUrlsFromPdfArrayBuffer(
-  buffer: ArrayBuffer
-): Promise<Array<{ url: string; platform: string; title: string }>> {
-  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer.slice(0)) });
-  const foundUrls: string[] = [];
-  const seen = new Set<string>();
-
-  const addCandidate = (raw: string) => {
-    const normalized = normalizeCandidateUrl(raw);
-    if (!normalized) return;
-    const dedupKey = normalized.replace(/\/+$/, '').toLowerCase();
-    if (!seen.has(dedupKey)) {
-      seen.add(dedupKey);
-      foundUrls.push(normalized);
-    }
-  };
-
-  try {
-    const doc = await loadingTask.promise;
-    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
-      const page = await doc.getPage(pageNum);
-      try {
-        const annotations = await page.getAnnotations();
-        for (const ann of annotations) {
-          if (ann && ann.subtype === 'Link') {
-            if (typeof ann.url === 'string' && ann.url.trim()) addCandidate(ann.url);
-            else if (typeof ann.unsafeUrl === 'string' && ann.unsafeUrl.trim()) addCandidate(ann.unsafeUrl);
-          }
-        }
-      } catch {
-        // continue
-      }
-
-      try {
-        const textContent = await page.getTextContent();
-        const lines: string[] = [];
-        let currentLine = '';
-        for (const item of textContent.items) {
-          if (!('str' in item)) continue;
-          currentLine += String(item.str || '');
-          if (Boolean((item as { hasEOL?: boolean }).hasEOL)) {
-            lines.push(currentLine.trim());
-            currentLine = '';
-          }
-        }
-        if (currentLine.trim()) lines.push(currentLine.trim());
-
-        const mergedLines: string[] = [];
-        for (const line of lines) {
-          if (
-            mergedLines.length > 0 &&
-            /(?:https?:\/\/|blog\.naver\.com|instagram\.com|facebook\.com|youtu\.be|youtube\.com|naver\.me)[^\s]*$/i.test(
-              mergedLines[mergedLines.length - 1]
-            ) &&
-            /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/.test(line) &&
-            !/^https?:\/\//i.test(line)
-          ) {
-            mergedLines[mergedLines.length - 1] += line;
-          } else {
-            mergedLines.push(line);
-          }
-        }
-
-        const fullText = mergedLines.join('\n');
-        const explicitUrlRegex = /https?:\/\/[^\s<>"{}|\\^`가-힣ㄱ-ㅎㅏ-ㅣ]+/gi;
-        for (const match of fullText.matchAll(explicitUrlRegex)) {
-          addCandidate(match[0]);
-        }
-        const bareSnsRegex =
-          /(?<![A-Za-z0-9@/_-])(?:(?:www\.|m\.)?(?:blog\.naver\.com|instagram\.com|instagr\.am|facebook\.com|fb\.watch|youtube\.com|youtu\.be|tiktok\.com|vt\.tiktok\.com|naver\.me|brunch\.co\.kr|blog\.daum\.net)|[a-z0-9-]+\.tistory\.com)\/[^\s<>"{}|\\^`가-힣ㄱ-ㅎㅏ-ㅣ]*/gi;
-        for (const match of fullText.matchAll(bareSnsRegex)) {
-          addCandidate(match[0]);
-        }
-      } catch {
-        // continue
-      }
-    }
-  } finally {
-    await loadingTask.destroy();
-  }
-
-  const counts = new Map<string, number>();
-  return foundUrls.map((url) => {
-    const platform = detectPlatform(url);
-    const n = (counts.get(platform) ?? 0) + 1;
-    counts.set(platform, n);
-    return { url, platform, title: `${platform} 콘텐츠 ${n} (PDF 추출)` };
-  });
 }
 
 async function buildSamplePdfBuffer(params: {

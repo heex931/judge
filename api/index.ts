@@ -145,10 +145,46 @@ function detectPlatform(rawUrl: string): string {
   }
 }
 
+const IGNORED_DOMAIN_SUFFIXES = [
+  'microsoft.com',
+  'adobe.com',
+  'w3.org',
+  'w3c.org',
+  'openxmlformats.org',
+  'purl.org',
+  'aiim.org',
+  'pdfa.org',
+  'hancom.com',
+  'iptc.org',
+  'xml.org',
+  'color.org',
+  'iec.ch',
+  'iso.org',
+  'dublincore.org',
+  'oasis-open.org',
+  'verypdf.com',
+  'foxitsoftware.com',
+  'ghostscript.com',
+  'libreoffice.org',
+  'documentfoundation.org',
+  'apache.org',
+  'iana.org',
+  'ietf.org',
+  'xmlns.com',
+  'example.com',
+  'localhost',
+];
+
+function isIgnoredMetadataHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.+$/, '');
+  if (host.startsWith('schemas.')) return true;
+  return IGNORED_DOMAIN_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+
 function normalizeCandidateUrl(raw: string): string | null {
   let candidate = raw.trim();
-  candidate = candidate.replace(/^[(<[{"'「『]+/, '');
-  candidate = candidate.replace(/[)>\]}"'.,;:!?」』※·]+$/, '');
+  candidate = candidate.replace(/^[(<[{"'「『【〔〈《•·▶▷※-]+/, '');
+  candidate = candidate.replace(/[)>\]}"'.,;:!?」』】〕〉》※·]+$/, '');
   if (!candidate) return null;
   if (!/^https?:\/\//i.test(candidate)) {
     candidate = `https://${candidate}`;
@@ -157,15 +193,8 @@ function normalizeCandidateUrl(raw: string): string | null {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (!parsed.hostname || !parsed.hostname.includes('.')) return null;
-    const lowerHost = parsed.hostname.toLowerCase();
-    if (
-      lowerHost === 'schemas.openxmlformats.org' ||
-      lowerHost === 'www.w3.org' ||
-      lowerHost === 'purl.org' ||
-      lowerHost === 'ns.adobe.com'
-    ) {
-      return null;
-    }
+    if (isIgnoredMetadataHost(parsed.hostname)) return null;
+    if (/\.(?:xsd|dtd|rdf|xml|icc)$/i.test(parsed.pathname)) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -296,23 +325,9 @@ async function extractUrlsFromPdfBuffer(
     console.error('pdf-lib URI scan warning:', e);
   }
 
-  // 2) Raw PDF /URI dictionaries + uncompressed text scan
+  // 2) Only inflate FlateDecode page content streams (skip XMP/XML metadata streams completely!)
   try {
     const latin = buffer.toString('latin1');
-    const uriDictRegex = /\/URI\s*\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
-    for (const match of latin.matchAll(uriDictRegex)) {
-      addCandidate(match[1].replace(/\\([()\\])/g, '$1'));
-    }
-    const hexUriRegex = /\/URI\s*<([0-9A-Fa-f\s]+)>/g;
-    for (const match of latin.matchAll(hexUriRegex)) {
-      const hex = match[1].replace(/\s+/g, '');
-      if (hex.length >= 14 && hex.length % 2 === 0) {
-        addCandidate(Buffer.from(hex, 'hex').toString('utf8'));
-      }
-    }
-    extractUrlsFromTextBlock(latin, addCandidate);
-
-    // 3) Inflate FlateDecode streams with Node zlib to catch visible text URLs
     const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
     let streamMatch: RegExpExecArray | null;
     let inflatedCount = 0;
@@ -323,17 +338,25 @@ async function extractUrlsFromPdfBuffer(
         const inflated = zlib.inflateSync(rawChunk);
         inflatedCount++;
         const streamText = inflated.toString('latin1');
-        // Extract literal PDF text operator strings inside (...) and join small kerning fragments
+        // Skip XMP/XML metadata blocks (Word/Adobe/HWP internal schemas)
+        if (
+          streamText.includes('<?xpacket') ||
+          streamText.includes('<x:xmpmeta') ||
+          streamText.includes('xmlns:') ||
+          !streamText.includes('BT')
+        ) {
+          continue;
+        }
         const tjText = streamText
           .replace(/\)\s*-?\d+(?:\.\d+)?\s*\(/g, '')
           .replace(/\\([()\\])/g, '$1');
         extractUrlsFromTextBlock(tjText, addCandidate);
       } catch {
-        // Not a zlib stream (e.g. JPEG/DCTDecode image)
+        // Not a zlib stream
       }
     }
   } catch (e) {
-    console.error('Raw PDF stream scan warning:', e);
+    console.error('PDF stream scan warning:', e);
   }
 
   const platformCounter = new Map<string, number>();
@@ -1989,11 +2012,13 @@ app.post('/api/admin/applicants/:id/pdf-confirm', requireAuth, requireAdmin, asy
     if (autoExtract) {
       try {
         const clientUrls = sanitizeClientExtractedUrls(req.body?.extractedUrls);
-        const serverUrls = await extractUrlsFromPdfBuffer(buffer);
-        const combined = [...clientUrls, ...serverUrls];
-        const uniqueKeys = new Set(combined.map((u) => u.url.replace(/\/+$/, '').toLowerCase()));
+        // Prefer browser's section-scoped extraction ("포천시 관련 콘텐츠 1건 제출" table);
+        // only fall back to server-side extraction when client sent no URLs.
+        const finalUrls =
+          clientUrls.length > 0 ? clientUrls : await extractUrlsFromPdfBuffer(buffer);
+        const uniqueKeys = new Set(finalUrls.map((u) => u.url.replace(/\/+$/, '').toLowerCase()));
         extractedCount = uniqueKeys.size;
-        const merged = await mergeExtractedUrlsForApplicant(supabase, applicantId, combined);
+        const merged = await mergeExtractedUrlsForApplicant(supabase, applicantId, finalUrls);
         addedCount = merged.addedCount;
         snsContents = merged.snsContents;
       } catch (extractErr) {
@@ -2180,7 +2205,6 @@ app.post('/api/admin/applicants/:id/extract-urls', requireAuth, requireAdmin, as
     }
 
     const clientUrls = sanitizeClientExtractedUrls(req.body?.extractedUrls);
-    const combined: Array<{ url: string; platform: string; title: string }> = [...clientUrls];
     const scannedDocs: string[] = [];
 
     const targets: Array<{ label: string; key: string | null }> = [
@@ -2189,21 +2213,29 @@ app.post('/api/admin/applicants/:id/extract-urls', requireAuth, requireAdmin, as
     ];
 
     for (const t of targets) {
-      if (!t.key) continue;
-      scannedDocs.push(t.label);
-      try {
-        const { data: blob, error: dlErr } = await supabase.storage.from(PDF_BUCKET).download(t.key);
-        if (dlErr || !blob) continue;
-        const buf = Buffer.from(await blob.arrayBuffer());
-        const urls = await extractUrlsFromPdfBuffer(buf);
-        combined.push(...urls);
-      } catch (scanErr) {
-        console.error('Server PDF scan warning:', scanErr);
+      if (t.key) scannedDocs.push(t.label);
+    }
+
+    // Prefer browser's section-scoped extraction ("포천시 관련 콘텐츠 1건 제출" table);
+    // fall back to server-side extraction only if client found nothing.
+    let finalUrls = [...clientUrls];
+    if (finalUrls.length === 0) {
+      for (const t of targets) {
+        if (!t.key) continue;
+        try {
+          const { data: blob, error: dlErr } = await supabase.storage.from(PDF_BUCKET).download(t.key);
+          if (dlErr || !blob) continue;
+          const buf = Buffer.from(await blob.arrayBuffer());
+          const urls = await extractUrlsFromPdfBuffer(buf);
+          finalUrls.push(...urls);
+        } catch (scanErr) {
+          console.error('Server PDF scan warning:', scanErr);
+        }
       }
     }
 
-    const uniqueKeys = new Set(combined.map((u) => u.url.replace(/\/+$/, '').toLowerCase()));
-    const merged = await mergeExtractedUrlsForApplicant(supabase, applicantId, combined);
+    const uniqueKeys = new Set(finalUrls.map((u) => u.url.replace(/\/+$/, '').toLowerCase()));
+    const merged = await mergeExtractedUrlsForApplicant(supabase, applicantId, finalUrls);
     res.json({
       ok: true,
       extractedCount: uniqueKeys.size,
