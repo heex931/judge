@@ -2215,6 +2215,32 @@ app.post('/api/admin/applicants/:id/extract-urls', requireAuth, requireAdmin, as
     const combined: Array<{ url: string; platform: string; title: string }> = [];
     const scannedDocs: string[] = [];
 
+    if (Array.isArray(req.body?.extractedUrls)) {
+      const pCounter = new Map<string, number>();
+      for (const item of req.body.extractedUrls.slice(0, 100)) {
+        const rawUrl =
+          typeof item === 'string'
+            ? item
+            : item && typeof item === 'object' && 'url' in item
+            ? String((item as { url?: unknown }).url || '')
+            : '';
+        const normalized = normalizeCandidateUrl(rawUrl);
+        if (!normalized) continue;
+        const platform = detectPlatform(normalized);
+        const idx = (pCounter.get(platform) ?? 0) + 1;
+        pCounter.set(platform, idx);
+        const rawTitle =
+          item && typeof item === 'object' && 'title' in item
+            ? String((item as { title?: unknown }).title || '').trim()
+            : '';
+        combined.push({
+          url: normalized,
+          platform,
+          title: (rawTitle || `${platform} 콘텐츠 ${idx} (PDF 추출)`).slice(0, 200),
+        });
+      }
+    }
+
     // Prioritize SNS 콘텐츠 PDF first, then 자기소개서 PDF
     const targets: Array<{ label: string; filename: string | null }> = [
       { label: 'SNS 콘텐츠 PDF', filename: existing.sns_pdf_filename },
@@ -2225,16 +2251,21 @@ app.post('/api/admin/applicants/:id/extract-urls', requireAuth, requireAdmin, as
       if (!t.filename) continue;
       const safePath = resolveSafeUploadPath(t.filename);
       if (!safePath || !fs.existsSync(safePath)) continue;
-      const buf = fs.readFileSync(safePath);
-      const urls = await extractUrlsFromPdfBuffer(buf);
-      combined.push(...urls);
       scannedDocs.push(t.label);
+      try {
+        const buf = fs.readFileSync(safePath);
+        const urls = await extractUrlsFromPdfBuffer(buf);
+        combined.push(...urls);
+      } catch (scanErr) {
+        console.error('Server PDF scan warning:', scanErr);
+      }
     }
 
+    const uniqueKeys = new Set(combined.map((u) => u.url.replace(/\/+$/, '').toLowerCase()));
     const merged = mergeExtractedUrlsForApplicant(applicantId, combined);
     res.json({
       ok: true,
-      extractedCount: combined.length,
+      extractedCount: uniqueKeys.size,
       addedCount: merged.addedCount,
       scannedDocs,
       snsContents: merged.snsContents,

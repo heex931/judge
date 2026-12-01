@@ -2,9 +2,19 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import path from 'path';
+import zlib from 'zlib';
 import multer from 'multer';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import {
+  PDFDocument,
+  PDFName,
+  PDFDict,
+  PDFArray,
+  PDFString,
+  PDFHexString,
+  StandardFonts,
+  rgb,
+} from 'pdf-lib';
 import ExcelJS from 'exceljs';
 
 const PDF_BUCKET = 'applicant-pdfs';
@@ -195,18 +205,62 @@ function isValidStoragePathForApplicant(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PDF URL Extractor (links + visible text)
+// Pure-JS Serverless PDF URL Extractor (zero worker/DOM dependency for Vercel)
+// Scans: (1) pdf-lib /Annots -> /A -> /URI, (2) raw /URI dicts & hex strings,
+//        (3) zlib-decompressed PDF content streams, (4) optional pdfjs fallback
 // ─────────────────────────────────────────────────────────────────────────────
+function extractUrlsFromTextBlock(text: string, addCandidate: (raw: string) => void): void {
+  const explicitRegex = /https?:\/\/[^\s<>"{}|\\^`()[\]]+/gi;
+  for (const match of text.matchAll(explicitRegex)) {
+    addCandidate(match[0]);
+  }
+  const bareSnsRegex =
+    /(?<![A-Za-z0-9@/_-])(?:(?:www\.|m\.)?(?:blog\.naver\.com|cafe\.naver\.com|post\.naver\.com|instagram\.com|instagr\.am|facebook\.com|fb\.watch|youtube\.com|youtu\.be|tiktok\.com|vt\.tiktok\.com|threads\.net|threads\.com|x\.com|twitter\.com|naver\.me|brunch\.co\.kr|blog\.daum\.net|band\.us|pf\.kakao\.com|story\.kakao\.com|velog\.io|notion\.site|linktr\.ee|litt\.ly|bit\.ly|vo\.la|me2\.do|han\.gl)|[a-z0-9-]+\.tistory\.com)\/[^\s<>"{}|\\^`()[\]]*/gi;
+  for (const match of text.matchAll(bareSnsRegex)) {
+    addCandidate(match[0]);
+  }
+}
+
+function sanitizeClientExtractedUrls(
+  rawList: unknown
+): Array<{ url: string; platform: string; title: string }> {
+  if (!Array.isArray(rawList)) return [];
+  const results: Array<{ url: string; platform: string; title: string }> = [];
+  const seen = new Set<string>();
+  const platformCounter = new Map<string, number>();
+
+  for (const item of rawList.slice(0, 100)) {
+    const rawUrl =
+      typeof item === 'string'
+        ? item
+        : item && typeof item === 'object' && 'url' in item
+        ? String((item as { url?: unknown }).url || '')
+        : '';
+    const normalized = normalizeCandidateUrl(rawUrl);
+    if (!normalized) continue;
+    const key = normalized.replace(/\/+$/, '').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const platform = detectPlatform(normalized);
+    const nextIdx = (platformCounter.get(platform) ?? 0) + 1;
+    platformCounter.set(platform, nextIdx);
+    const rawTitle =
+      item && typeof item === 'object' && 'title' in item
+        ? String((item as { title?: unknown }).title || '').trim()
+        : '';
+    results.push({
+      url: normalized,
+      platform,
+      title: (rawTitle || `${platform} 콘텐츠 ${nextIdx} (PDF 추출)`).slice(0, 200),
+    });
+  }
+  return results;
+}
+
 async function extractUrlsFromPdfBuffer(
   buffer: Buffer
 ): Promise<Array<{ url: string; platform: string; title: string }>> {
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(buffer),
-    useSystemFonts: true,
-    disableFontFace: true,
-  });
-
   const foundUrls: string[] = [];
   const seen = new Set<string>();
 
@@ -220,76 +274,66 @@ async function extractUrlsFromPdfBuffer(
     }
   };
 
+  // 1) Pure-JS pdf-lib annotation /URI inspection (100% safe on Vercel Lambda)
   try {
-    const doc = await loadingTask.promise;
-    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
-      const page = await doc.getPage(pageNum);
-
-      try {
-        const annotations = await page.getAnnotations();
-        for (const ann of annotations) {
-          if (ann && ann.subtype === 'Link') {
-            if (typeof ann.url === 'string' && ann.url.trim()) {
-              addCandidate(ann.url);
-            } else if (typeof ann.unsafeUrl === 'string' && ann.unsafeUrl.trim()) {
-              addCandidate(ann.unsafeUrl);
-            }
-          }
+    const pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+    const ctx = pdfDoc.context;
+    for (const page of pdfDoc.getPages()) {
+      const annotsObj = page.node.lookup(PDFName.of('Annots'));
+      if (!(annotsObj instanceof PDFArray)) continue;
+      for (let i = 0; i < annotsObj.size(); i++) {
+        const annot = ctx.lookup(annotsObj.get(i));
+        if (!(annot instanceof PDFDict)) continue;
+        const action = annot.lookup(PDFName.of('A'));
+        if (!(action instanceof PDFDict)) continue;
+        const uriVal = action.lookup(PDFName.of('URI'));
+        if (uriVal instanceof PDFString || uriVal instanceof PDFHexString) {
+          addCandidate(uriVal.decodeText());
         }
-      } catch {
-        // continue
-      }
-
-      try {
-        const textContent = await page.getTextContent();
-        const lines: string[] = [];
-        let currentLine = '';
-
-        for (const item of textContent.items) {
-          if (!('str' in item)) continue;
-          const str = String(item.str || '');
-          const hasEol = Boolean((item as { hasEOL?: boolean }).hasEOL);
-          currentLine += str;
-          if (hasEol) {
-            lines.push(currentLine.trim());
-            currentLine = '';
-          }
-        }
-        if (currentLine.trim()) lines.push(currentLine.trim());
-
-        const mergedLines: string[] = [];
-        for (const line of lines) {
-          if (
-            mergedLines.length > 0 &&
-            /(?:https?:\/\/|blog\.naver\.com|instagram\.com|facebook\.com|youtu\.be|youtube\.com|naver\.me)[^\s]*$/i.test(
-              mergedLines[mergedLines.length - 1]
-            ) &&
-            /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/.test(line) &&
-            !/^https?:\/\//i.test(line)
-          ) {
-            mergedLines[mergedLines.length - 1] = mergedLines[mergedLines.length - 1] + line;
-          } else {
-            mergedLines.push(line);
-          }
-        }
-
-        const fullText = mergedLines.join('\n');
-        const explicitUrlRegex = /https?:\/\/[^\s<>"{}|\\^`가-힣ㄱ-ㅎㅏ-ㅣ]+/gi;
-        for (const match of fullText.matchAll(explicitUrlRegex)) {
-          addCandidate(match[0]);
-        }
-
-        const bareSnsRegex =
-          /(?<![A-Za-z0-9@/_-])(?:(?:www\.|m\.)?(?:blog\.naver\.com|instagram\.com|instagr\.am|facebook\.com|fb\.watch|youtube\.com|youtu\.be|tiktok\.com|vt\.tiktok\.com|naver\.me|brunch\.co\.kr|blog\.daum\.net)|[a-z0-9-]+\.tistory\.com)\/[^\s<>"{}|\\^`가-힣ㄱ-ㅎㅏ-ㅣ]*/gi;
-        for (const match of fullText.matchAll(bareSnsRegex)) {
-          addCandidate(match[0]);
-        }
-      } catch {
-        // continue
       }
     }
-  } finally {
-    await loadingTask.destroy();
+  } catch (e) {
+    console.error('pdf-lib URI scan warning:', e);
+  }
+
+  // 2) Raw PDF /URI dictionaries + uncompressed text scan
+  try {
+    const latin = buffer.toString('latin1');
+    const uriDictRegex = /\/URI\s*\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
+    for (const match of latin.matchAll(uriDictRegex)) {
+      addCandidate(match[1].replace(/\\([()\\])/g, '$1'));
+    }
+    const hexUriRegex = /\/URI\s*<([0-9A-Fa-f\s]+)>/g;
+    for (const match of latin.matchAll(hexUriRegex)) {
+      const hex = match[1].replace(/\s+/g, '');
+      if (hex.length >= 14 && hex.length % 2 === 0) {
+        addCandidate(Buffer.from(hex, 'hex').toString('utf8'));
+      }
+    }
+    extractUrlsFromTextBlock(latin, addCandidate);
+
+    // 3) Inflate FlateDecode streams with Node zlib to catch visible text URLs
+    const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    let streamMatch: RegExpExecArray | null;
+    let inflatedCount = 0;
+    while ((streamMatch = streamRegex.exec(latin)) !== null && inflatedCount < 120) {
+      const rawChunk = Buffer.from(streamMatch[1], 'latin1');
+      if (rawChunk.length < 8 || rawChunk.length > 2 * 1024 * 1024) continue;
+      try {
+        const inflated = zlib.inflateSync(rawChunk);
+        inflatedCount++;
+        const streamText = inflated.toString('latin1');
+        // Extract literal PDF text operator strings inside (...) and join small kerning fragments
+        const tjText = streamText
+          .replace(/\)\s*-?\d+(?:\.\d+)?\s*\(/g, '')
+          .replace(/\\([()\\])/g, '$1');
+        extractUrlsFromTextBlock(tjText, addCandidate);
+      } catch {
+        // Not a zlib stream (e.g. JPEG/DCTDecode image)
+      }
+    }
+  } catch (e) {
+    console.error('Raw PDF stream scan warning:', e);
   }
 
   const platformCounter = new Map<string, number>();
@@ -1944,9 +1988,12 @@ app.post('/api/admin/applicants/:id/pdf-confirm', requireAuth, requireAdmin, asy
 
     if (autoExtract) {
       try {
-        const extracted = await extractUrlsFromPdfBuffer(buffer);
-        extractedCount = extracted.length;
-        const merged = await mergeExtractedUrlsForApplicant(supabase, applicantId, extracted);
+        const clientUrls = sanitizeClientExtractedUrls(req.body?.extractedUrls);
+        const serverUrls = await extractUrlsFromPdfBuffer(buffer);
+        const combined = [...clientUrls, ...serverUrls];
+        const uniqueKeys = new Set(combined.map((u) => u.url.replace(/\/+$/, '').toLowerCase()));
+        extractedCount = uniqueKeys.size;
+        const merged = await mergeExtractedUrlsForApplicant(supabase, applicantId, combined);
         addedCount = merged.addedCount;
         snsContents = merged.snsContents;
       } catch (extractErr) {
@@ -2132,7 +2179,8 @@ app.post('/api/admin/applicants/:id/extract-urls', requireAuth, requireAdmin, as
       return;
     }
 
-    const combined: Array<{ url: string; platform: string; title: string }> = [];
+    const clientUrls = sanitizeClientExtractedUrls(req.body?.extractedUrls);
+    const combined: Array<{ url: string; platform: string; title: string }> = [...clientUrls];
     const scannedDocs: string[] = [];
 
     const targets: Array<{ label: string; key: string | null }> = [
@@ -2142,18 +2190,23 @@ app.post('/api/admin/applicants/:id/extract-urls', requireAuth, requireAdmin, as
 
     for (const t of targets) {
       if (!t.key) continue;
-      const { data: blob, error: dlErr } = await supabase.storage.from(PDF_BUCKET).download(t.key);
-      if (dlErr || !blob) continue;
-      const buf = Buffer.from(await blob.arrayBuffer());
-      const urls = await extractUrlsFromPdfBuffer(buf);
-      combined.push(...urls);
       scannedDocs.push(t.label);
+      try {
+        const { data: blob, error: dlErr } = await supabase.storage.from(PDF_BUCKET).download(t.key);
+        if (dlErr || !blob) continue;
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const urls = await extractUrlsFromPdfBuffer(buf);
+        combined.push(...urls);
+      } catch (scanErr) {
+        console.error('Server PDF scan warning:', scanErr);
+      }
     }
 
+    const uniqueKeys = new Set(combined.map((u) => u.url.replace(/\/+$/, '').toLowerCase()));
     const merged = await mergeExtractedUrlsForApplicant(supabase, applicantId, combined);
     res.json({
       ok: true,
-      extractedCount: combined.length,
+      extractedCount: uniqueKeys.size,
       addedCount: merged.addedCount,
       scannedDocs,
       snsContents: merged.snsContents,

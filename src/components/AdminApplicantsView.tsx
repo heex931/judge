@@ -23,6 +23,7 @@ import {
   updateApplicant,
   uploadApplicantPdf,
 } from '../lib/api';
+import { extractUrlsFromPdfArrayBuffer } from '../lib/pdfUrlExtractor';
 import type { AdminApplicantItem, PdfDocType } from '../types';
 import { PdfViewer } from './PdfViewer';
 import { StatusText } from './StatusText';
@@ -35,11 +36,17 @@ interface SnsDraftRow {
 
 const PLATFORM_OPTIONS = [
   '네이버 블로그',
+  '네이버 카페',
+  '네이버 포스트',
   '인스타그램 게시물',
   '인스타그램 릴스',
   '페이스북 게시물',
   '유튜브',
   '틱톡',
+  '스레드',
+  'X(트위터)',
+  '티스토리',
+  '브런치',
   '웹페이지',
 ];
 
@@ -273,7 +280,10 @@ export function AdminApplicantsView() {
     setBanner(null);
     setExtractingId(item.id);
     try {
-      const res = await extractApplicantUrlsFromPdf(item.id);
+      const res = await extractApplicantUrlsFromPdf(item.id, {
+        hasPdf: item.hasPdf,
+        hasSnsPdf: item.hasSnsPdf,
+      });
       if (res.addedCount > 0) {
         setBanner({
           type: 'success',
@@ -287,7 +297,7 @@ export function AdminApplicantsView() {
       } else {
         setBanner({
           type: 'error',
-          message: `${item.name} 지원자의 업로드된 PDF에서 추출 가능한 URL을 찾지 못했습니다. 스캔 이미지 PDF인 경우 URL을 직접 입력해 주세요.`,
+          message: `${item.name} 지원자의 업로드된 PDF에서 추출 가능한 URL을 찾지 못했습니다. 스캔 이미지(캡처) PDF인 경우 URL을 직접 입력해 주세요.`,
         });
       }
       loadApplicants();
@@ -302,20 +312,50 @@ export function AdminApplicantsView() {
   };
 
   const handleExtractUrlsInModal = async () => {
-    if (!editingItem) return;
     setModalError(null);
     setModalExtracting(true);
     try {
-      const res = await extractApplicantUrlsFromPdf(editingItem.id);
-      if (res.snsContents.length > 0) {
-        setSnsRows(
-          res.snsContents.map((s) => ({ title: s.title, platform: s.platform, url: s.url }))
-        );
+      const collected: SnsDraftRow[] = [];
+
+      // 1) Extract directly from newly selected local PDF files before saving
+      const localFiles = [pendingSnsFile, pendingIntroFile].filter(Boolean) as File[];
+      for (const f of localFiles) {
+        const buf = await f.arrayBuffer();
+        const found = await extractUrlsFromPdfArrayBuffer(buf);
+        for (const u of found) {
+          collected.push({ title: u.title, platform: u.platform, url: u.url });
+        }
       }
-      if (res.extractedCount === 0) {
-        setModalError('업로드된 PDF에서 추출 가능한 URL을 찾지 못했습니다. (스캔 이미지 PDF는 직접 입력 필요)');
+
+      // 2) Also extract from already-uploaded PDFs when editing an existing applicant
+      if (editingItem && (editingItem.hasPdf || editingItem.hasSnsPdf)) {
+        const res = await extractApplicantUrlsFromPdf(editingItem.id, {
+          hasPdf: editingItem.hasPdf,
+          hasSnsPdf: editingItem.hasSnsPdf,
+        });
+        for (const s of res.snsContents) {
+          collected.push({ title: s.title, platform: s.platform, url: s.url });
+        }
+        loadApplicants();
       }
-      loadApplicants();
+
+      if (collected.length === 0) {
+        setModalError('첨부된 PDF에서 추출 가능한 URL을 찾지 못했습니다. (스캔·이미지 PDF는 URL을 직접 입력해 주세요)');
+      } else {
+        setSnsRows((prev) => {
+          const existingValid = prev.filter((r) => r.url.trim().length > 0);
+          const seen = new Set(existingValid.map((r) => r.url.trim().replace(/\/+$/, '').toLowerCase()));
+          const merged = [...existingValid];
+          for (const item of collected) {
+            const key = item.url.trim().replace(/\/+$/, '').toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(item);
+            }
+          }
+          return merged.length > 0 ? merged : [{ title: '', platform: '네이버 블로그', url: '' }];
+        });
+      }
     } catch (err: unknown) {
       setModalError(err instanceof Error ? err.message : 'PDF URL 추출에 실패했습니다.');
     } finally {
@@ -741,7 +781,9 @@ export function AdminApplicantsView() {
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {editingItem && (editingItem.hasPdf || editingItem.hasSnsPdf) && (
+                    {(pendingIntroFile ||
+                      pendingSnsFile ||
+                      (editingItem && (editingItem.hasPdf || editingItem.hasSnsPdf))) && (
                       <button
                         type="button"
                         disabled={modalExtracting}
@@ -753,7 +795,7 @@ export function AdminApplicantsView() {
                         ) : (
                           <Link2 className="w-3.5 h-3.5" />
                         )}
-                        <span>업로드 PDF에서 URL 추출</span>
+                        <span>PDF에서 URL 추출</span>
                       </button>
                     )}
                     <button

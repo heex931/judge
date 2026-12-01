@@ -14,6 +14,7 @@ import type {
   SnsContent,
 } from '../types';
 import { localStore } from './localStore';
+import { extractUrlsFromPdfArrayBuffer, type ExtractedPdfUrl } from './pdfUrlExtractor';
 
 export type RuntimeMode = 'server' | 'local';
 
@@ -352,6 +353,16 @@ export async function uploadApplicantPdf(
   }
 
   if (detectedServerStorage === 'supabase') {
+    let clientExtractedUrls: ExtractedPdfUrl[] = [];
+    if (autoExtract) {
+      try {
+        const buf = await file.arrayBuffer();
+        clientExtractedUrls = await extractUrlsFromPdfArrayBuffer(buf);
+      } catch {
+        // Server-side pure-JS extractor still runs as fallback
+      }
+    }
+
     const { signedUrl, storagePath } = await requestJson<{
       signedUrl: string;
       storagePath: string;
@@ -380,6 +391,7 @@ export async function uploadApplicantPdf(
         storagePath,
         originalName: file.name,
         autoExtract,
+        extractedUrls: clientExtractedUrls,
       }),
     });
   }
@@ -406,7 +418,10 @@ export async function deleteApplicantPdf(
   );
 }
 
-export async function extractApplicantUrlsFromPdf(applicantId: number): Promise<{
+export async function extractApplicantUrlsFromPdf(
+  applicantId: number,
+  docAvailability?: { hasPdf?: boolean; hasSnsPdf?: boolean }
+): Promise<{
   ok: boolean;
   extractedCount: number;
   addedCount: number;
@@ -416,8 +431,26 @@ export async function extractApplicantUrlsFromPdf(applicantId: number): Promise<
   if ((await ensureRuntimeMode()) === 'local') {
     return localStore.extractApplicantUrlsFromPdf(applicantId);
   }
+
+  // Extract in browser with full pdf.js + pdf-lib engine (handles Korean text layers & HWP table wraps)
+  const clientExtractedUrls: ExtractedPdfUrl[] = [];
+  const docTypesToScan: PdfDocType[] = [];
+  if (docAvailability?.hasSnsPdf !== false) docTypesToScan.push('sns');
+  if (docAvailability?.hasPdf !== false) docTypesToScan.push('intro');
+
+  for (const dt of docTypesToScan) {
+    try {
+      const buf = await fetchApplicantPdfBuffer(applicantId, dt);
+      const urls = await extractUrlsFromPdfArrayBuffer(buf);
+      clientExtractedUrls.push(...urls);
+    } catch {
+      // Missing slot or fetch fallback — server still scans stored PDFs
+    }
+  }
+
   return requestJson(`/api/admin/applicants/${applicantId}/extract-urls`, {
     method: 'POST',
+    body: JSON.stringify({ extractedUrls: clientExtractedUrls }),
   });
 }
 

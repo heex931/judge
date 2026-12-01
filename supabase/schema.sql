@@ -101,7 +101,15 @@ ALTER TABLE public.sns_contents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.evaluations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.evaluation_history ENABLE ROW LEVEL SECURITY;
 
--- 8. 제출 PDF 보관용 비공개 Storage 버킷 생성 (인증된 서버 서명 URL로만 열람)
+-- 8. 서버 전용 역할(service_role)에 테이블·시퀀스 권한 명시적 부여 (anon/공개 접근은 계속 차단)
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
+
+-- 9. 제출 PDF 보관용 비공개 Storage 버킷 생성 (인증된 서버 서명 URL로만 열람)
 INSERT INTO storage.buckets (id, name, public)
 VALUES ('applicant-pdfs', 'applicant-pdfs', FALSE)
 ON CONFLICT (id) DO NOTHING;
+
+-- 10. PostgREST 스키마 캐시 즉시 새로고침
+NOTIFY pgrst, 'reload schema';
