@@ -30,6 +30,7 @@ function apiUrl(path: string): string {
 let authToken: string | null = null;
 let unauthorizedHandler: ((message: string) => void) | null = null;
 let detectedMode: RuntimeMode | null = null;
+let detectedServerStorage: 'supabase' | 'local' = 'local';
 let modeDetectPromise: Promise<RuntimeMode> | null = null;
 
 export function setAuthToken(token: string | null): void {
@@ -54,7 +55,7 @@ export async function ensureRuntimeMode(): Promise<RuntimeMode> {
 
   modeDetectPromise = (async () => {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2500);
+    const timer = window.setTimeout(() => controller.abort(), 3500);
     try {
       const res = await fetch(apiUrl('/api/health'), {
         method: 'GET',
@@ -64,9 +65,10 @@ export async function ensureRuntimeMode(): Promise<RuntimeMode> {
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
-          const data = (await res.json()) as { ok?: boolean };
+          const data = (await res.json()) as { ok?: boolean; storage?: string };
           if (data?.ok === true) {
             detectedMode = 'server';
+            detectedServerStorage = data.storage === 'supabase' ? 'supabase' : 'local';
             return 'server';
           }
         }
@@ -222,6 +224,20 @@ export async function fetchApplicantPdfBuffer(
     }
     throw new ApiError(msg, res.status);
   }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    const data = (await res.json()) as { signedUrl?: string };
+    if (!data.signedUrl || !/^https?:\/\//i.test(data.signedUrl)) {
+      throw new ApiError('유효한 PDF 열람 주소를 받지 못했습니다.', 500);
+    }
+    const fileRes = await fetch(data.signedUrl);
+    if (!fileRes.ok) {
+      throw new ApiError('스토리지에서 PDF 파일을 불러오지 못했습니다.', fileRes.status);
+    }
+    return fileRes.arrayBuffer();
+  }
+
   return res.arrayBuffer();
 }
 
@@ -334,6 +350,40 @@ export async function uploadApplicantPdf(
   if ((await ensureRuntimeMode()) === 'local') {
     return localStore.uploadApplicantPdf(applicantId, file, docType, autoExtract);
   }
+
+  if (detectedServerStorage === 'supabase') {
+    const { signedUrl, storagePath } = await requestJson<{
+      signedUrl: string;
+      storagePath: string;
+    }>(`/api/admin/applicants/${applicantId}/pdf-upload-url`, {
+      method: 'POST',
+      body: JSON.stringify({ docType }),
+    });
+
+    if (!/^https?:\/\//i.test(signedUrl)) {
+      throw new ApiError('유효한 업로드 URL을 받지 못했습니다.', 500);
+    }
+
+    const putRes = await fetch(signedUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/pdf' },
+      body: file,
+    });
+    if (!putRes.ok) {
+      throw new ApiError('스토리지 파일 전송에 실패했습니다. 잠시 후 다시 시도해 주세요.', putRes.status);
+    }
+
+    return requestJson(`/api/admin/applicants/${applicantId}/pdf-confirm`, {
+      method: 'POST',
+      body: JSON.stringify({
+        docType,
+        storagePath,
+        originalName: file.name,
+        autoExtract,
+      }),
+    });
+  }
+
   const formData = new FormData();
   formData.append('file', file);
   const qs = `docType=${encodeURIComponent(docType)}&autoExtract=${autoExtract ? 'true' : 'false'}`;
