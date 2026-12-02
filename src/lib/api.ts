@@ -420,7 +420,7 @@ export async function deleteApplicantPdf(
 
 export async function extractApplicantUrlsFromPdf(
   applicantId: number,
-  docAvailability?: { hasPdf?: boolean; hasSnsPdf?: boolean }
+  docAvailability?: { hasPdf?: boolean }
 ): Promise<{
   ok: boolean;
   extractedCount: number;
@@ -434,13 +434,9 @@ export async function extractApplicantUrlsFromPdf(
 
   // Extract in browser with full pdf.js + pdf-lib engine (handles Korean text layers & HWP table wraps)
   const clientExtractedUrls: ExtractedPdfUrl[] = [];
-  const docTypesToScan: PdfDocType[] = [];
-  if (docAvailability?.hasSnsPdf !== false) docTypesToScan.push('sns');
-  if (docAvailability?.hasPdf !== false) docTypesToScan.push('intro');
-
-  for (const dt of docTypesToScan) {
+  if (docAvailability?.hasPdf !== false) {
     try {
-      const buf = await fetchApplicantPdfBuffer(applicantId, dt);
+      const buf = await fetchApplicantPdfBuffer(applicantId, 'intro');
       const urls = await extractUrlsFromPdfArrayBuffer(buf);
       clientExtractedUrls.push(...urls);
     } catch {

@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { fetchJudgeApplicantDetail, saveJudgeEvaluation } from '../lib/api';
 import { EVALUATION_CRITERIA } from '../types';
-import type { JudgeApplicantDetail, PdfDocType } from '../types';
+import type { JudgeApplicantDetail } from '../types';
 import { PdfViewer } from './PdfViewer';
 import { StatusText } from './StatusText';
 
@@ -38,7 +38,6 @@ export function JudgeEvaluateView({
   const [detail, setDetail] = useState<JudgeApplicantDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [activeDocType, setActiveDocType] = useState<PdfDocType>('intro');
 
   // Editable form state
   const [contentInput, setContentInput] = useState('');
@@ -69,7 +68,6 @@ export function JudgeEvaluateView({
         if (!active) return;
         const app = res.applicant;
         setDetail(app);
-        setActiveDocType(app.hasPdf ? 'intro' : app.hasSnsPdf ? 'sns' : 'intro');
         setContentInput(app.evaluation.contentScore !== null ? String(app.evaluation.contentScore) : '');
         setMotivationInput(
           app.evaluation.motivationScore !== null ? String(app.evaluation.motivationScore) : ''
@@ -368,49 +366,15 @@ export function JudgeEvaluateView({
               )}
             </div>
 
-            {/* Document Switcher + PDF Original Viewer */}
-            <div className="flex-1 min-h-0 flex flex-col p-4 gap-3">
-              <div className="flex items-center justify-between gap-3 shrink-0">
-                <div className="inline-flex items-center p-1 bg-slate-200/80 rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() => setActiveDocType('intro')}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      activeDocType === 'intro'
-                        ? 'bg-white text-slate-900 shadow-xs font-semibold'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    자기소개서 PDF {!detail.hasPdf && '(미등록)'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveDocType('sns')}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      activeDocType === 'sns'
-                        ? 'bg-white text-slate-900 shadow-xs font-semibold'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    포천시 SNS 콘텐츠 PDF {!detail.hasSnsPdf && '(미등록)'}
-                  </button>
-                </div>
-                <span className="text-[11px] text-slate-500 whitespace-nowrap">
-                  제출 PDF 두 파일을 전환하며 원본 그대로 열람할 수 있습니다.
-                </span>
-              </div>
-
+            {/* PDF Original Viewer */}
+            <div className="flex-1 min-h-0 flex flex-col p-4">
               <div className="flex-1 min-h-0">
                 <PdfViewer
                   applicantId={detail.id}
-                  docType={activeDocType}
-                  hasPdf={activeDocType === 'sns' ? detail.hasSnsPdf : detail.hasPdf}
-                  pdfOriginalName={
-                    activeDocType === 'sns' ? detail.snsPdfOriginalName : detail.pdfOriginalName
-                  }
-                  emptyTitle={
-                    activeDocType === 'sns' ? 'SNS 콘텐츠 PDF 미등록' : '자기소개서 PDF 미등록'
-                  }
+                  docType="intro"
+                  hasPdf={detail.hasPdf}
+                  pdfOriginalName={detail.pdfOriginalName}
+                  emptyTitle="자기소개서 PDF 미등록"
                 />
               </div>
             </div>

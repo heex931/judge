@@ -60,6 +60,7 @@ export function PdfViewer({
   const [pageNumber, setPageNumber] = useState(1);
   const [pageInput, setPageInput] = useState('1');
   const [scale, setScale] = useState(1.1);
+  const [fitWidthMode, setFitWidthMode] = useState(true);
   const [loading, setLoading] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -80,6 +81,7 @@ export function PdfViewer({
     setNumPages(0);
     setPageNumber(1);
     setPageInput('1');
+    setFitWidthMode(true);
     setLinks([]);
     setError(null);
 
@@ -99,6 +101,21 @@ export function PdfViewer({
           void loadingTask.destroy();
           return;
         }
+        try {
+          const firstPage = await doc.getPage(1);
+          const unscaled = firstPage.getViewport({ scale: 1 });
+          const containerWidth = (scrollContainerRef.current?.clientWidth ?? 0) - 40;
+          if (containerWidth > 100 && unscaled.width > 0) {
+            const initialFitScale = Math.max(
+              0.5,
+              Math.min(2.2, Number((containerWidth / unscaled.width).toFixed(2)))
+            );
+            setScale(initialFitScale);
+          }
+        } catch {
+          // Keep default scale if width cannot be measured yet
+        }
+        if (cancelled) return;
         setPdfDoc(doc);
         setNumPages(doc.numPages);
         setPageNumber(1);
@@ -221,15 +238,63 @@ export function PdfViewer({
   );
 
   const handleFitWidth = useCallback(async () => {
+    setFitWidthMode(true);
     if (!pdfDoc || !scrollContainerRef.current) return;
     const page = await pdfDoc.getPage(pageNumber);
     const unscaled = page.getViewport({ scale: 1 });
-    const containerWidth = scrollContainerRef.current.clientWidth - 48;
+    const containerWidth = scrollContainerRef.current.clientWidth - 40;
     if (containerWidth > 100 && unscaled.width > 0) {
       const nextScale = Math.max(0.5, Math.min(2.2, Number((containerWidth / unscaled.width).toFixed(2))));
       setScale(nextScale);
     }
   }, [pdfDoc, pageNumber]);
+
+  // Keep page fitted to viewport width on resize, fullscreen toggle, or page change while fitWidthMode is active
+  useEffect(() => {
+    if (!fitWidthMode || !pdfDoc) return;
+    let cancelled = false;
+
+    const recalc = async () => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        const unscaled = page.getViewport({ scale: 1 });
+        const containerWidth = container.clientWidth - 40;
+        if (containerWidth > 100 && unscaled.width > 0) {
+          const nextScale = Math.max(
+            0.5,
+            Math.min(2.2, Number((containerWidth / unscaled.width).toFixed(2)))
+          );
+          setScale((prev) => (Math.abs(prev - nextScale) >= 0.02 ? nextScale : prev));
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(() => {
+      void recalc();
+    });
+
+    const container = scrollContainerRef.current;
+    const observer =
+      container && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            void recalc();
+          })
+        : null;
+    if (observer && container) {
+      observer.observe(container);
+    }
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+    };
+  }, [fitWidthMode, pdfDoc, pageNumber, isFullscreen]);
 
   const zoomPercent = Math.round(scale * 100);
 
@@ -304,7 +369,10 @@ export function PdfViewer({
             <div className="flex items-center gap-1 border border-slate-200 rounded-md px-1 py-0.5 bg-slate-50">
               <button
                 type="button"
-                onClick={() => setScale((s) => Math.max(0.5, Number((s - 0.15).toFixed(2))))}
+                onClick={() => {
+                  setFitWidthMode(false);
+                  setScale((s) => Math.max(0.5, Number((s - 0.15).toFixed(2))));
+                }}
                 disabled={scale <= 0.5}
                 aria-label="축소"
                 className="p-1 text-slate-700 hover:bg-white rounded disabled:opacity-35 transition-colors"
@@ -316,7 +384,10 @@ export function PdfViewer({
               </span>
               <button
                 type="button"
-                onClick={() => setScale((s) => Math.min(2.2, Number((s + 0.15).toFixed(2))))}
+                onClick={() => {
+                  setFitWidthMode(false);
+                  setScale((s) => Math.min(2.2, Number((s + 0.15).toFixed(2))));
+                }}
                 disabled={scale >= 2.2}
                 aria-label="확대"
                 className="p-1 text-slate-700 hover:bg-white rounded disabled:opacity-35 transition-colors"
@@ -326,7 +397,12 @@ export function PdfViewer({
               <button
                 type="button"
                 onClick={handleFitWidth}
-                className="px-2 py-0.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-white rounded transition-colors whitespace-nowrap"
+                aria-pressed={fitWidthMode}
+                className={`px-2 py-0.5 text-xs rounded transition-colors whitespace-nowrap ${
+                  fitWidthMode
+                    ? 'bg-white text-civic-900 font-semibold shadow-2xs ring-1 ring-slate-200'
+                    : 'font-medium text-slate-600 hover:text-slate-900 hover:bg-white'
+                }`}
               >
                 너비 맞춤
               </button>

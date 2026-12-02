@@ -192,12 +192,7 @@ export function JudgeListView({ user, onSelectApplicant }: JudgeListViewProps) {
                       <div className="flex items-center gap-2.5 text-xs text-slate-600">
                         <span className={`inline-flex items-center gap-1 ${item.hasPdf ? 'text-slate-700' : 'text-slate-400'}`}>
                           <FileText className="w-3.5 h-3.5" />
-                          {item.hasPdf ? '자기소개서' : '자기소개서 없음'}
-                        </span>
-                        <span aria-hidden="true" className="text-slate-300">·</span>
-                        <span className={`inline-flex items-center gap-1 ${item.hasSnsPdf ? 'text-slate-700' : 'text-slate-400'}`}>
-                          <FileText className="w-3.5 h-3.5" />
-                          {item.hasSnsPdf ? 'SNS PDF' : 'SNS PDF 없음'}
+                          {item.hasPdf ? '자기소개서 PDF' : 'PDF 없음'}
                         </span>
                         <span aria-hidden="true" className="text-slate-300">·</span>
                         <span className="inline-flex items-center gap-1 tabular-nums">

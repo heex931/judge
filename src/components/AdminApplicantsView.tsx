@@ -24,7 +24,7 @@ import {
   uploadApplicantPdf,
 } from '../lib/api';
 import { extractUrlsFromPdfArrayBuffer } from '../lib/pdfUrlExtractor';
-import type { AdminApplicantItem, PdfDocType } from '../types';
+import type { AdminApplicantItem } from '../types';
 import { PdfViewer } from './PdfViewer';
 import { StatusText } from './StatusText';
 
@@ -71,22 +71,18 @@ export function AdminApplicantsView() {
   const [memo, setMemo] = useState('');
   const [snsRows, setSnsRows] = useState<SnsDraftRow[]>([{ title: '', platform: '네이버 블로그', url: '' }]);
   const [pendingIntroFile, setPendingIntroFile] = useState<File | null>(null);
-  const [pendingSnsFile, setPendingSnsFile] = useState<File | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [modalExtracting, setModalExtracting] = useState(false);
 
   // Direct row PDF upload state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [uploadTarget, setUploadTarget] = useState<{ applicantId: number; docType: PdfDocType } | null>(null);
-  const [uploadingKey, setUploadingKey] = useState<string | null>(null);
+  const [uploadTargetId, setUploadTargetId] = useState<number | null>(null);
+  const [uploadingId, setUploadingId] = useState<number | null>(null);
   const [extractingId, setExtractingId] = useState<number | null>(null);
 
   // PDF preview modal state
-  const [previewState, setPreviewState] = useState<{
-    applicant: AdminApplicantItem;
-    docType: PdfDocType;
-  } | null>(null);
+  const [previewApplicant, setPreviewApplicant] = useState<AdminApplicantItem | null>(null);
 
   // Delete confirmation modal
   const [deleteTarget, setDeleteTarget] = useState<AdminApplicantItem | null>(null);
@@ -118,8 +114,7 @@ export function AdminApplicantsView() {
       (a) =>
         a.name.toLowerCase().includes(q) ||
         a.receiptNumber.toLowerCase().includes(q) ||
-        (a.pdfOriginalName && a.pdfOriginalName.toLowerCase().includes(q)) ||
-        (a.snsPdfOriginalName && a.snsPdfOriginalName.toLowerCase().includes(q))
+        (a.pdfOriginalName && a.pdfOriginalName.toLowerCase().includes(q))
     );
   }, [applicants, search]);
 
@@ -131,7 +126,6 @@ export function AdminApplicantsView() {
     setMemo('');
     setSnsRows([{ title: '', platform: '네이버 블로그', url: '' }]);
     setPendingIntroFile(null);
-    setPendingSnsFile(null);
     setModalError(null);
     setModalOpen(true);
   };
@@ -147,7 +141,6 @@ export function AdminApplicantsView() {
         : [{ title: '', platform: '네이버 블로그', url: '' }]
     );
     setPendingIntroFile(null);
-    setPendingSnsFile(null);
     setModalError(null);
     setModalOpen(true);
   };
@@ -196,29 +189,23 @@ export function AdminApplicantsView() {
         targetId = created.id;
       }
 
-      let totalAddedUrls = 0;
-      const uploadedLabels: string[] = [];
+      let addedUrls = 0;
+      let uploadedPdf = false;
 
       if (pendingIntroFile) {
         const res = await uploadApplicantPdf(targetId, pendingIntroFile, 'intro', true);
-        uploadedLabels.push('자기소개서 PDF');
-        totalAddedUrls += res.addedCount;
-      }
-      if (pendingSnsFile) {
-        const res = await uploadApplicantPdf(targetId, pendingSnsFile, 'sns', true);
-        uploadedLabels.push('SNS 콘텐츠 PDF');
-        totalAddedUrls += res.addedCount;
+        uploadedPdf = true;
+        addedUrls = res.addedCount;
       }
 
       const baseMsg = editingItem
         ? `${name.trim()} 지원자 정보가 수정되었습니다.`
         : `${name.trim()} 지원자가 등록되었습니다.`;
-      const pdfMsg =
-        uploadedLabels.length > 0
-          ? ` (${uploadedLabels.join(' · ')} 업로드 완료${
-              totalAddedUrls > 0 ? `, PDF에서 콘텐츠 URL ${totalAddedUrls}건 자동 추출` : ''
-            })`
-          : '';
+      const pdfMsg = uploadedPdf
+        ? ` (자기소개서 PDF 업로드 완료${
+            addedUrls > 0 ? `, PDF에서 콘텐츠 URL ${addedUrls}건 자동 추출` : ''
+          })`
+        : '';
 
       setBanner({ type: 'success', message: `${baseMsg}${pdfMsg}` });
       setModalOpen(false);
@@ -230,8 +217,8 @@ export function AdminApplicantsView() {
     }
   };
 
-  const triggerPdfUpload = (applicantId: number, docType: PdfDocType) => {
-    setUploadTarget({ applicantId, docType });
+  const triggerPdfUpload = (applicantId: number) => {
+    setUploadTargetId(applicantId);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
       fileInputRef.current.click();
@@ -240,7 +227,7 @@ export function AdminApplicantsView() {
 
   const handlePdfFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !uploadTarget) return;
+    if (!file || uploadTargetId === null) return;
     setBanner(null);
 
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
@@ -248,11 +235,9 @@ export function AdminApplicantsView() {
       return;
     }
 
-    const key = `${uploadTarget.applicantId}:${uploadTarget.docType}`;
-    const docLabel = uploadTarget.docType === 'sns' ? 'SNS 콘텐츠 PDF' : '자기소개서 PDF';
-    setUploadingKey(key);
+    setUploadingId(uploadTargetId);
     try {
-      const res = await uploadApplicantPdf(uploadTarget.applicantId, file, uploadTarget.docType, true);
+      const res = await uploadApplicantPdf(uploadTargetId, file, 'intro', true);
       const urlSummary =
         res.addedCount > 0
           ? ` PDF에서 새로운 콘텐츠 URL ${res.addedCount}건이 자동 추출·등록되었습니다.`
@@ -262,7 +247,7 @@ export function AdminApplicantsView() {
 
       setBanner({
         type: 'success',
-        message: `${docLabel}(${res.pdfOriginalName})가 업로드되었습니다.${urlSummary}`,
+        message: `자기소개서 PDF(${res.pdfOriginalName})가 업로드되었습니다.${urlSummary}`,
       });
       loadApplicants();
     } catch (err: unknown) {
@@ -271,8 +256,8 @@ export function AdminApplicantsView() {
         message: err instanceof Error ? err.message : 'PDF 업로드 중 오류가 발생했습니다.',
       });
     } finally {
-      setUploadingKey(null);
-      setUploadTarget(null);
+      setUploadingId(null);
+      setUploadTargetId(null);
     }
   };
 
@@ -282,12 +267,11 @@ export function AdminApplicantsView() {
     try {
       const res = await extractApplicantUrlsFromPdf(item.id, {
         hasPdf: item.hasPdf,
-        hasSnsPdf: item.hasSnsPdf,
       });
       if (res.addedCount > 0) {
         setBanner({
           type: 'success',
-          message: `${item.name} 지원자의 ${res.scannedDocs.join('·')}에서 콘텐츠 URL ${res.addedCount}건을 새로 추출하여 등록했습니다.`,
+          message: `${item.name} 지원자의 자기소개서 PDF에서 콘텐츠 URL ${res.addedCount}건을 새로 추출하여 등록했습니다.`,
         });
       } else if (res.extractedCount > 0) {
         setBanner({
@@ -317,21 +301,19 @@ export function AdminApplicantsView() {
     try {
       const collected: SnsDraftRow[] = [];
 
-      // 1) Extract directly from newly selected local PDF files before saving
-      const localFiles = [pendingSnsFile, pendingIntroFile].filter(Boolean) as File[];
-      for (const f of localFiles) {
-        const buf = await f.arrayBuffer();
+      // 1) Extract directly from newly selected local PDF file before saving
+      if (pendingIntroFile) {
+        const buf = await pendingIntroFile.arrayBuffer();
         const found = await extractUrlsFromPdfArrayBuffer(buf);
         for (const u of found) {
           collected.push({ title: u.title, platform: u.platform, url: u.url });
         }
       }
 
-      // 2) Also extract from already-uploaded PDFs when editing an existing applicant
-      if (editingItem && (editingItem.hasPdf || editingItem.hasSnsPdf)) {
+      // 2) Also extract from already-uploaded PDF when editing an existing applicant
+      if (editingItem && editingItem.hasPdf) {
         const res = await extractApplicantUrlsFromPdf(editingItem.id, {
           hasPdf: editingItem.hasPdf,
-          hasSnsPdf: editingItem.hasSnsPdf,
         });
         for (const s of res.snsContents) {
           collected.push({ title: s.title, platform: s.platform, url: s.url });
@@ -379,12 +361,11 @@ export function AdminApplicantsView() {
     }
   };
 
-  const handleRemovePdf = async (item: AdminApplicantItem, docType: PdfDocType) => {
+  const handleRemovePdf = async (item: AdminApplicantItem) => {
     setBanner(null);
-    const label = docType === 'sns' ? 'SNS 콘텐츠 PDF' : '자기소개서 PDF';
     try {
-      await deleteApplicantPdf(item.id, docType);
-      setBanner({ type: 'success', message: `${item.name} 지원자의 ${label} 연결이 해제되었습니다.` });
+      await deleteApplicantPdf(item.id, 'intro');
+      setBanner({ type: 'success', message: `${item.name} 지원자의 자기소개서 PDF 연결이 해제되었습니다.` });
       loadApplicants();
     } catch (err: unknown) {
       setBanner({
@@ -394,22 +375,17 @@ export function AdminApplicantsView() {
     }
   };
 
-  const renderPdfSlot = (item: AdminApplicantItem, docType: PdfDocType) => {
-    const isSns = docType === 'sns';
-    const hasFile = isSns ? item.hasSnsPdf : item.hasPdf;
-    const origName = isSns ? item.snsPdfOriginalName : item.pdfOriginalName;
-    const fileSize = isSns ? item.snsPdfSize : item.pdfSize;
-    const key = `${item.id}:${docType}`;
-    const isUploading = uploadingKey === key;
+  const renderPdfSlot = (item: AdminApplicantItem) => {
+    const isUploading = uploadingId === item.id;
 
-    if (!hasFile) {
+    if (!item.hasPdf) {
       return (
         <div className="flex items-center gap-2">
           <span className="text-xs text-slate-400">미등록</span>
           <button
             type="button"
             disabled={isUploading}
-            onClick={() => triggerPdfUpload(item.id, docType)}
+            onClick={() => triggerPdfUpload(item.id)}
             className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-civic-900 bg-civic-50 border border-civic-900/20 rounded-md hover:bg-civic-100 whitespace-nowrap"
           >
             <Upload className="w-3 h-3" />
@@ -423,19 +399,19 @@ export function AdminApplicantsView() {
       <div className="space-y-1">
         <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800">
           <FileText className="w-3.5 h-3.5 text-civic-900 shrink-0" />
-          <span className="max-w-[175px] truncate" title={origName || ''}>
-            {origName}
+          <span className="max-w-[220px] truncate" title={item.pdfOriginalName || ''}>
+            {item.pdfOriginalName}
           </span>
-          {fileSize && (
+          {item.pdfSize && (
             <span className="text-slate-400 font-mono text-[11px] shrink-0">
-              ({formatBytes(fileSize)})
+              ({formatBytes(item.pdfSize)})
             </span>
           )}
         </div>
         <div className="flex items-center gap-1.5 text-[11px]">
           <button
             type="button"
-            onClick={() => setPreviewState({ applicant: item, docType })}
+            onClick={() => setPreviewApplicant(item)}
             className="inline-flex items-center gap-0.5 font-medium text-civic-900 hover:underline whitespace-nowrap"
           >
             <Eye className="w-3 h-3" />
@@ -445,7 +421,7 @@ export function AdminApplicantsView() {
           <button
             type="button"
             disabled={isUploading}
-            onClick={() => triggerPdfUpload(item.id, docType)}
+            onClick={() => triggerPdfUpload(item.id)}
             className="inline-flex items-center gap-0.5 font-medium text-slate-600 hover:text-slate-900 hover:underline whitespace-nowrap"
           >
             <Upload className="w-3 h-3" />
@@ -454,7 +430,7 @@ export function AdminApplicantsView() {
           <span className="text-slate-300">·</span>
           <button
             type="button"
-            onClick={() => handleRemovePdf(item, docType)}
+            onClick={() => handleRemovePdf(item)}
             className="font-medium text-red-600 hover:underline whitespace-nowrap"
           >
             제거
@@ -479,7 +455,7 @@ export function AdminApplicantsView() {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <p className="text-xs text-slate-500">
-            자기소개서 PDF · 포천시 SNS 콘텐츠 PDF 분리 업로드 및 PDF 기반 콘텐츠 URL 자동 추출
+            자기소개서 PDF 업로드 및 PDF 기반 콘텐츠 URL 자동 추출
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">지원자 및 제출 자료 관리</h1>
         </div>
@@ -559,7 +535,6 @@ export function AdminApplicantsView() {
                   <th className="py-3 px-4 whitespace-nowrap">접수번호</th>
                   <th className="py-3 px-4 whitespace-nowrap">지원자</th>
                   <th className="py-3 px-4 whitespace-nowrap">자기소개서 PDF</th>
-                  <th className="py-3 px-4 whitespace-nowrap">SNS 콘텐츠 PDF</th>
                   <th className="py-3 px-4 whitespace-nowrap">추출·등록된 SNS URL</th>
                   <th className="py-3 px-4 whitespace-nowrap">심사 상태</th>
                   <th className="py-3 px-4 text-right whitespace-nowrap">관리</th>
@@ -579,8 +554,7 @@ export function AdminApplicantsView() {
                         </p>
                       )}
                     </td>
-                    <td className="py-3.5 px-4">{renderPdfSlot(item, 'intro')}</td>
-                    <td className="py-3.5 px-4">{renderPdfSlot(item, 'sns')}</td>
+                    <td className="py-3.5 px-4">{renderPdfSlot(item)}</td>
                     <td className="py-3.5 px-4">
                       <div className="space-y-1.5">
                         {item.snsContents.length === 0 ? (
@@ -605,7 +579,7 @@ export function AdminApplicantsView() {
                             ))}
                           </div>
                         )}
-                        {(item.hasPdf || item.hasSnsPdf) && (
+                        {item.hasPdf && (
                           <button
                             type="button"
                             disabled={extractingId === item.id}
@@ -725,49 +699,30 @@ export function AdminApplicantsView() {
                 />
               </div>
 
-              {/* Dual PDF Upload Section */}
+              {/* PDF Upload Section */}
               <div className="pt-3 border-t border-slate-200 space-y-3">
                 <div>
-                  <h3 className="text-xs font-bold text-slate-900">제출 PDF 파일 첨부 (자동 URL 추출 지원)</h3>
+                  <h3 className="text-xs font-bold text-slate-900">자기소개서 PDF 파일 첨부 (자동 URL 추출 지원)</h3>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    자기소개서 PDF와 포천시 관련 SNS 콘텐츠 PDF를 각각 첨부하면 저장 시 PDF 내 콘텐츠 URL이 자동으로 추출·등록됩니다.
+                    자기소개서 PDF를 첨부하면 저장 시 포천시 관련 콘텐츠 표의 URL이 자동으로 추출·등록됩니다.
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                    <label className="block text-xs font-semibold text-slate-800">
-                      ① 자기소개서 PDF
-                    </label>
-                    {editingItem?.hasPdf && !pendingIntroFile && (
-                      <p className="text-[11px] text-slate-600 truncate" title={editingItem.pdfOriginalName || ''}>
-                        현재 파일: {editingItem.pdfOriginalName}
-                      </p>
-                    )}
-                    <input
-                      type="file"
-                      accept=".pdf,application/pdf"
-                      onChange={(e) => setPendingIntroFile(e.target.files?.[0] ?? null)}
-                      className="block w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-md file:border file:border-slate-300 file:text-xs file:font-semibold file:bg-white file:text-slate-700 hover:file:bg-slate-100"
-                    />
-                  </div>
-
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                    <label className="block text-xs font-semibold text-slate-800">
-                      ② 포천시 SNS 콘텐츠 PDF
-                    </label>
-                    {editingItem?.hasSnsPdf && !pendingSnsFile && (
-                      <p className="text-[11px] text-slate-600 truncate" title={editingItem.snsPdfOriginalName || ''}>
-                        현재 파일: {editingItem.snsPdfOriginalName}
-                      </p>
-                    )}
-                    <input
-                      type="file"
-                      accept=".pdf,application/pdf"
-                      onChange={(e) => setPendingSnsFile(e.target.files?.[0] ?? null)}
-                      className="block w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-md file:border file:border-slate-300 file:text-xs file:font-semibold file:bg-white file:text-slate-700 hover:file:bg-slate-100"
-                    />
-                  </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                  <label className="block text-xs font-semibold text-slate-800">
+                    자기소개서 PDF
+                  </label>
+                  {editingItem?.hasPdf && !pendingIntroFile && (
+                    <p className="text-[11px] text-slate-600 truncate" title={editingItem.pdfOriginalName || ''}>
+                      현재 파일: {editingItem.pdfOriginalName}
+                    </p>
+                  )}
+                  <input
+                    type="file"
+                    accept=".pdf,application/pdf"
+                    onChange={(e) => setPendingIntroFile(e.target.files?.[0] ?? null)}
+                    className="block w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-md file:border file:border-slate-300 file:text-xs file:font-semibold file:bg-white file:text-slate-700 hover:file:bg-slate-100"
+                  />
                 </div>
               </div>
 
@@ -781,9 +736,7 @@ export function AdminApplicantsView() {
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {(pendingIntroFile ||
-                      pendingSnsFile ||
-                      (editingItem && (editingItem.hasPdf || editingItem.hasSnsPdf))) && (
+                    {(pendingIntroFile || editingItem?.hasPdf) && (
                       <button
                         type="button"
                         disabled={modalExtracting}
@@ -896,51 +849,24 @@ export function AdminApplicantsView() {
         </div>
       )}
 
-      {/* Dual-Document PDF Preview Modal */}
-      {previewState && (
+      {/* PDF Preview Modal */}
+      {previewApplicant && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-6">
           <div className="bg-white rounded-xl w-full max-w-5xl h-[88vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between gap-4">
               <div className="flex items-center gap-3 text-sm min-w-0">
                 <span className="font-mono font-semibold text-civic-900 shrink-0">
-                  {previewState.applicant.receiptNumber}
+                  {previewApplicant.receiptNumber}
                 </span>
                 <span className="text-slate-300">/</span>
-                <span className="font-bold text-slate-900 truncate">{previewState.applicant.name}</span>
-
-                <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-md ml-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPreviewState((prev) => (prev ? { ...prev, docType: 'intro' } : null))
-                    }
-                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                      previewState.docType === 'intro'
-                        ? 'bg-white text-slate-900 shadow-xs font-semibold'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    자기소개서 PDF
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPreviewState((prev) => (prev ? { ...prev, docType: 'sns' } : null))
-                    }
-                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                      previewState.docType === 'sns'
-                        ? 'bg-white text-slate-900 shadow-xs font-semibold'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    SNS 콘텐츠 PDF
-                  </button>
-                </div>
+                <span className="font-bold text-slate-900 truncate">{previewApplicant.name}</span>
+                <span className="text-slate-300">·</span>
+                <span className="text-xs font-medium text-slate-600 shrink-0">자기소개서 PDF</span>
               </div>
 
               <button
                 type="button"
-                onClick={() => setPreviewState(null)}
+                onClick={() => setPreviewApplicant(null)}
                 className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100 shrink-0"
               >
                 <X className="w-4 h-4" />
@@ -948,21 +874,11 @@ export function AdminApplicantsView() {
             </div>
             <div className="flex-1 min-h-0 p-4 bg-slate-100">
               <PdfViewer
-                applicantId={previewState.applicant.id}
-                docType={previewState.docType}
-                hasPdf={
-                  previewState.docType === 'sns'
-                    ? previewState.applicant.hasSnsPdf
-                    : previewState.applicant.hasPdf
-                }
-                pdfOriginalName={
-                  previewState.docType === 'sns'
-                    ? previewState.applicant.snsPdfOriginalName
-                    : previewState.applicant.pdfOriginalName
-                }
-                emptyTitle={
-                  previewState.docType === 'sns' ? 'SNS 콘텐츠 PDF 미등록' : '자기소개서 PDF 미등록'
-                }
+                applicantId={previewApplicant.id}
+                docType="intro"
+                hasPdf={previewApplicant.hasPdf}
+                pdfOriginalName={previewApplicant.pdfOriginalName}
+                emptyTitle="자기소개서 PDF 미등록"
               />
             </div>
           </div>
@@ -978,7 +894,7 @@ export function AdminApplicantsView() {
               <span className="font-semibold text-slate-900">
                 {deleteTarget.receiptNumber} · {deleteTarget.name}
               </span>{' '}
-              지원자를 삭제하면 연결된 자기소개서·SNS 콘텐츠 PDF 파일, SNS URL, 모든 심사위원의 평가 데이터가 함께 삭제됩니다. 계속하시겠습니까?
+              지원자를 삭제하면 연결된 자기소개서 PDF 파일, SNS URL, 모든 심사위원의 평가 데이터가 함께 삭제됩니다. 계속하시겠습니까?
             </p>
             <div className="mt-6 flex items-center justify-end gap-2">
               <button
