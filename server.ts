@@ -9,6 +9,13 @@ import { fileURLToPath } from 'url';
 import multer from 'multer';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import ExcelJS from 'exceljs';
+import {
+  DEFAULT_OBJECTIVE_SCORES,
+  DEFAULT_OBJECTIVE_SOURCE_NAME,
+  matchObjectiveScore,
+  normalizeApplicantNameKey,
+} from './src/data/defaultObjectiveScores';
+import type { ObjectiveScoreEntry, ObjectiveScoreSheetMeta } from './src/types';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -116,6 +123,23 @@ db.exec(`
     change_reason TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (applicant_id) REFERENCES applicants(id) ON DELETE CASCADE,
     FOREIGN KEY (judge_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS objective_scores (
+    seq INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    region_score INTEGER NOT NULL DEFAULT 0,
+    career_score INTEGER NOT NULL DEFAULT 0,
+    channel_score INTEGER NOT NULL DEFAULT 0,
+    subscriber_score INTEGER NOT NULL DEFAULT 0,
+    excellent_bonus INTEGER NOT NULL DEFAULT 0,
+    objective_total INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS objective_sheet_meta (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    source_name TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   );
 `);
 
@@ -848,8 +872,124 @@ function getFiveJudges(): ActiveJudgeRow[] {
   return active;
 }
 
+function sanitizeObjectiveEntry(raw: Partial<ObjectiveScoreEntry>, fallbackSeq: number): ObjectiveScoreEntry | null {
+  const name = String(raw.name ?? '').trim();
+  if (!name) return null;
+  const seqNum = Number(raw.seq);
+  const seq = Number.isInteger(seqNum) && seqNum > 0 ? seqNum : fallbackSeq;
+  const clamp = (v: unknown, max: number) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(max, Math.round(n)));
+  };
+  const regionScore = clamp(raw.regionScore, 10);
+  const careerScore = clamp(raw.careerScore, 10);
+  const channelScore = clamp(raw.channelScore, 10);
+  const subscriberScore = clamp(raw.subscriberScore, 15);
+  const excellentBonus = clamp(raw.excellentBonus, 5);
+  return {
+    seq,
+    name: name.slice(0, 80),
+    regionScore,
+    careerScore,
+    channelScore,
+    subscriberScore,
+    excellentBonus,
+    objectiveTotal: regionScore + careerScore + channelScore + subscriberScore + excellentBonus,
+  };
+}
+
+function loadObjectiveSheetFromDb(): { meta: ObjectiveScoreSheetMeta; entries: ObjectiveScoreEntry[] } {
+  const rows = db
+    .prepare(
+      `SELECT seq, name, region_score, career_score, channel_score, subscriber_score, excellent_bonus, objective_total
+       FROM objective_scores
+       ORDER BY seq ASC`
+    )
+    .all() as Array<{
+    seq: number;
+    name: string;
+    region_score: number;
+    career_score: number;
+    channel_score: number;
+    subscriber_score: number;
+    excellent_bonus: number;
+    objective_total: number;
+  }>;
+
+  const metaRow = db
+    .prepare(`SELECT source_name, updated_at FROM objective_sheet_meta WHERE id = 1`)
+    .get() as { source_name: string; updated_at: string } | undefined;
+
+  if (rows.length === 0 && !metaRow) {
+    return {
+      meta: {
+        sourceName: DEFAULT_OBJECTIVE_SOURCE_NAME,
+        updatedAt: null,
+        count: DEFAULT_OBJECTIVE_SCORES.length,
+      },
+      entries: DEFAULT_OBJECTIVE_SCORES,
+    };
+  }
+
+  const entries: ObjectiveScoreEntry[] = rows.map((r) => ({
+    seq: r.seq,
+    name: r.name,
+    regionScore: r.region_score,
+    careerScore: r.career_score,
+    channelScore: r.channel_score,
+    subscriberScore: r.subscriber_score,
+    excellentBonus: r.excellent_bonus,
+    objectiveTotal: r.objective_total,
+  }));
+
+  return {
+    meta: {
+      sourceName: metaRow?.source_name ?? DEFAULT_OBJECTIVE_SOURCE_NAME,
+      updatedAt: metaRow?.updated_at ?? null,
+      count: entries.length,
+    },
+    entries,
+  };
+}
+
+function saveObjectiveSheetToDb(sourceName: string, entries: ObjectiveScoreEntry[]): {
+  meta: ObjectiveScoreSheetMeta;
+  entries: ObjectiveScoreEntry[];
+} {
+  const ts = nowTimestamp();
+  const tx = db.transaction(() => {
+    db.prepare(`DELETE FROM objective_scores`).run();
+    const insert = db.prepare(`
+      INSERT INTO objective_scores
+        (seq, name, region_score, career_score, channel_score, subscriber_score, excellent_bonus, objective_total)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const e of entries) {
+      insert.run(
+        e.seq,
+        e.name,
+        e.regionScore,
+        e.careerScore,
+        e.channelScore,
+        e.subscriberScore,
+        e.excellentBonus,
+        e.objectiveTotal
+      );
+    }
+    db.prepare(`
+      INSERT INTO objective_sheet_meta (id, source_name, updated_at)
+      VALUES (1, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET source_name = excluded.source_name, updated_at = excluded.updated_at
+    `).run(sourceName, ts);
+  });
+  tx();
+  return loadObjectiveSheetFromDb();
+}
+
 function computeResultsMatrix() {
   const judges = getFiveJudges();
+  const objectiveSheet = loadObjectiveSheetFromDb();
   const applicants = db
     .prepare(
       `SELECT id, receipt_number, name, pdf_filename
@@ -917,6 +1057,14 @@ function computeResultsMatrix() {
       finalAverage = Number((sumTotal / 5).toFixed(1));
     }
 
+    const objectiveScore = matchObjectiveScore(app.name, app.receipt_number, objectiveSheet.entries);
+    const exactCombinedSum =
+      allCompleted && exactTotalSum !== null && objectiveScore !== null
+        ? objectiveScore.objectiveTotal * 5 + exactTotalSum
+        : null;
+    const combinedTotal =
+      exactCombinedSum !== null ? Number((exactCombinedSum / 5).toFixed(1)) : null;
+
     return {
       applicantId: app.id,
       receiptNumber: app.receipt_number,
@@ -928,36 +1076,72 @@ function computeResultsMatrix() {
       contentAverage,
       motivationAverage,
       finalAverage,
+      objectiveScore,
+      combinedTotal,
+      subjectiveRank: null as number | null,
+      subjectiveIsTied: false,
+      combinedRank: null as number | null,
+      combinedIsTied: false,
       rank: null as number | null,
       isTied: false,
       _exactTotalSum: exactTotalSum,
+      _exactCombinedSum: exactCombinedSum,
     };
   });
 
-  // Rank completed applicants descending by exact total sum with standard competition tie ranking (공동 순위)
-  const completedRows = rows
+  // 1) Subjective (50pt) tie-aware competition ranking
+  const subjCompleted = rows
     .filter((r) => r.allCompleted && r._exactTotalSum !== null)
     .sort((a, b) => (b._exactTotalSum ?? 0) - (a._exactTotalSum ?? 0));
-
-  const sumFrequency = new Map<number, number>();
-  for (const r of completedRows) {
-    const key = r._exactTotalSum as number;
-    sumFrequency.set(key, (sumFrequency.get(key) ?? 0) + 1);
+  const subjFreq = new Map<number, number>();
+  for (const r of subjCompleted) {
+    const s = r._exactTotalSum as number;
+    subjFreq.set(s, (subjFreq.get(s) ?? 0) + 1);
   }
-
-  let currentRank = 0;
-  let prevSum: number | null = null;
-  completedRows.forEach((r, idx) => {
-    const sum = r._exactTotalSum as number;
-    if (prevSum === null || sum < prevSum) {
-      currentRank = idx + 1;
-      prevSum = sum;
+  let curSubjRank = 0;
+  let prevSubj: number | null = null;
+  subjCompleted.forEach((r, idx) => {
+    const s = r._exactTotalSum as number;
+    if (prevSubj === null || s < prevSubj) {
+      curSubjRank = idx + 1;
+      prevSubj = s;
     }
-    r.rank = currentRank;
-    r.isTied = (sumFrequency.get(sum) ?? 0) > 1;
+    r.subjectiveRank = curSubjRank;
+    r.subjectiveIsTied = (subjFreq.get(s) ?? 0) > 1;
   });
 
-  // Sort final output: ranked completed applicants first (ascending rank, then receiptNumber), then incomplete by receiptNumber
+  // 2) Combined (100pt = Objective 50 + Subjective 50) tie-aware competition ranking
+  const combCompleted = rows
+    .filter((r) => r._exactCombinedSum !== null)
+    .sort((a, b) => (b._exactCombinedSum ?? 0) - (a._exactCombinedSum ?? 0));
+  const combFreq = new Map<number, number>();
+  for (const r of combCompleted) {
+    const s = r._exactCombinedSum as number;
+    combFreq.set(s, (combFreq.get(s) ?? 0) + 1);
+  }
+  let curCombRank = 0;
+  let prevComb: number | null = null;
+  combCompleted.forEach((r, idx) => {
+    const s = r._exactCombinedSum as number;
+    if (prevComb === null || s < prevComb) {
+      curCombRank = idx + 1;
+      prevComb = s;
+    }
+    r.combinedRank = curCombRank;
+    r.combinedIsTied = (combFreq.get(s) ?? 0) > 1;
+  });
+
+  const hasAnyCombined = combCompleted.length > 0;
+  for (const r of rows) {
+    if (hasAnyCombined) {
+      r.rank = r.combinedRank;
+      r.isTied = r.combinedIsTied;
+    } else {
+      r.rank = r.subjectiveRank;
+      r.isTied = r.subjectiveIsTied;
+    }
+  }
+
   const sortedRows = [...rows].sort((a, b) => {
     if (a.rank !== null && b.rank !== null) {
       if (a.rank !== b.rank) return a.rank - b.rank;
@@ -965,6 +1149,9 @@ function computeResultsMatrix() {
     }
     if (a.rank !== null) return -1;
     if (b.rank !== null) return 1;
+    if (a.subjectiveRank !== null && b.subjectiveRank !== null && a.subjectiveRank !== b.subjectiveRank) {
+      return a.subjectiveRank - b.subjectiveRank;
+    }
     return a.receiptNumber.localeCompare(b.receiptNumber);
   });
 
@@ -975,7 +1162,8 @@ function computeResultsMatrix() {
       name: j.name,
       judgeOrder: j.judge_order ?? idx + 1,
     })),
-    rows: sortedRows.map(({ _exactTotalSum: _omit, ...rest }) => rest),
+    rows: sortedRows.map(({ _exactTotalSum: _omit1, _exactCombinedSum: _omit2, ...rest }) => rest),
+    objectiveSheet,
   };
 }
 
@@ -2475,6 +2663,65 @@ app.get('/api/admin/results', requireAuth, requireAdmin, (_req, res) => {
   res.json(computeResultsMatrix());
 });
 
+app.put('/api/admin/objective-scores', requireAuth, requireAdmin, (req, res) => {
+  const sourceName = String(req.body?.sourceName || DEFAULT_OBJECTIVE_SOURCE_NAME).trim().slice(0, 160);
+  const rawEntries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+  if (rawEntries.length === 0) {
+    res.status(400).json({ error: '저장할 객관적 평가 점수 데이터가 없습니다.' });
+    return;
+  }
+
+  const bySeq = new Map<number, ObjectiveScoreEntry>();
+  rawEntries.forEach((item: Partial<ObjectiveScoreEntry>, idx: number) => {
+    const clean = sanitizeObjectiveEntry(item, idx + 1);
+    if (clean) bySeq.set(clean.seq, clean);
+  });
+
+  const entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  if (entries.length === 0) {
+    res.status(400).json({ error: '유효한 객관적 평가 항목이 없습니다.' });
+    return;
+  }
+
+  const saved = saveObjectiveSheetToDb(sourceName || DEFAULT_OBJECTIVE_SOURCE_NAME, entries);
+  res.json({ ok: true, objectiveSheet: saved });
+});
+
+app.put('/api/admin/objective-scores/entry', requireAuth, requireAdmin, (req, res) => {
+  const current = loadObjectiveSheetFromDb();
+  const entries = [...current.entries];
+  const rawSeq = Number(req.body?.seq);
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({ error: '지원자 이름을 입력해 주세요.' });
+    return;
+  }
+
+  const targetKey = normalizeApplicantNameKey(name);
+  let targetIdx = Number.isInteger(rawSeq) && rawSeq > 0 ? entries.findIndex((e) => e.seq === rawSeq) : -1;
+  if (targetIdx === -1) {
+    targetIdx = entries.findIndex((e) => normalizeApplicantNameKey(e.name) === targetKey);
+  }
+
+  const maxSeq = entries.reduce((m, e) => Math.max(m, e.seq), 0);
+  const nextSeq = targetIdx >= 0 ? entries[targetIdx].seq : Number.isInteger(rawSeq) && rawSeq > 0 ? rawSeq : maxSeq + 1;
+  const clean = sanitizeObjectiveEntry({ ...req.body, seq: nextSeq, name }, nextSeq);
+  if (!clean) {
+    res.status(400).json({ error: '객관적 평가 점수 형식이 올바르지 않습니다.' });
+    return;
+  }
+
+  if (targetIdx >= 0) {
+    entries[targetIdx] = clean;
+  } else {
+    entries.push(clean);
+  }
+  entries.sort((a, b) => a.seq - b.seq);
+
+  const saved = saveObjectiveSheetToDb(current.meta.sourceName, entries);
+  res.json({ ok: true, entry: clean, objectiveSheet: saved });
+});
+
 app.put('/api/admin/evaluations', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
   const admin = req.user!;
   const applicantId = Number(req.body?.applicantId);
@@ -2640,28 +2887,36 @@ app.get('/api/admin/history', requireAuth, requireAdmin, (req, res) => {
   });
 });
 
-// Excel Download (PRD Section 10-5)
+// Excel Download (100pt Integrated: Objective 50 + Subjective 50)
 app.get('/api/admin/export-excel', requireAuth, requireAdmin, async (_req, res) => {
   try {
-    const { judges, rows } = computeResultsMatrix();
+    const { judges, rows, objectiveSheet } = computeResultsMatrix();
     const workbook = new ExcelJS.Workbook();
     workbook.creator = '포천시 SNS 서포터즈 심사 관리 시스템';
     workbook.created = new Date();
 
-    // Sheet 1: Exact 12 columns required by PRD 10-5
-    const wsSummary = workbook.addWorksheet('최종 심사 결과');
+    // Sheet 1: Integrated 100pt Results
+    const wsSummary = workbook.addWorksheet('최종 심사 결과(100점)');
     wsSummary.columns = [
+      { header: '최종 순위(100점)', key: 'combinedRank', width: 16 },
       { header: '접수번호', key: 'receiptNumber', width: 16 },
-      { header: '지원자 이름', key: 'applicantName', width: 14 },
-      { header: '평가자 1 점수', key: 'judge1', width: 14 },
-      { header: '평가자 2 점수', key: 'judge2', width: 14 },
-      { header: '평가자 3 점수', key: 'judge3', width: 14 },
-      { header: '평가자 4 점수', key: 'judge4', width: 14 },
-      { header: '평가자 5 점수', key: 'judge5', width: 14 },
-      { header: '콘텐츠 제작 능력 평균', key: 'contentAvg', width: 22 },
-      { header: '지원동기 및 활동계획 평균', key: 'motivationAvg', width: 24 },
-      { header: '최종 평균 점수', key: 'finalAvg', width: 16 },
-      { header: '최종 순위', key: 'rank', width: 14 },
+      { header: '지원자 이름', key: 'applicantName', width: 16 },
+      { header: '①지역성(10)', key: 'regionScore', width: 13 },
+      { header: '②활동경력(10)', key: 'careerScore', width: 14 },
+      { header: '③채널수(10)', key: 'channelScore', width: 13 },
+      { header: '④구독자수(15)', key: 'subscriberScore', width: 14 },
+      { header: '⑤우수서포터즈(5)', key: 'excellentBonus', width: 16 },
+      { header: '객관적 합계(50)', key: 'objectiveTotal', width: 16 },
+      { header: '평가자 1 점수', key: 'judge1', width: 13 },
+      { header: '평가자 2 점수', key: 'judge2', width: 13 },
+      { header: '평가자 3 점수', key: 'judge3', width: 13 },
+      { header: '평가자 4 점수', key: 'judge4', width: 13 },
+      { header: '평가자 5 점수', key: 'judge5', width: 13 },
+      { header: '⑥자기소개서 평균(20)', key: 'motivationAvg', width: 20 },
+      { header: '⑦콘텐츠 평균(30)', key: 'contentAvg', width: 18 },
+      { header: '주관적 평균(50)', key: 'finalAvg', width: 16 },
+      { header: '최종 합계(100점)', key: 'combinedTotal', width: 17 },
+      { header: '주관적 순위(50점)', key: 'subjectiveRank', width: 16 },
       { header: '심사 완료 여부', key: 'completed', width: 16 },
     ];
 
@@ -2676,18 +2931,28 @@ app.get('/api/admin/export-excel', requireAuth, requireAdmin, async (_req, res) 
         if (!cell || cell.status !== 'completed' || cell.totalScore === null) return '-';
         return cell.totalScore;
       };
+      const obj = r.objectiveScore;
       wsSummary.addRow({
+        combinedRank: r.combinedRank !== null ? (r.combinedIsTied ? `공동 ${r.combinedRank}위` : `${r.combinedRank}위`) : '-',
         receiptNumber: r.receiptNumber,
         applicantName: r.applicantName,
+        regionScore: obj ? obj.regionScore : '-',
+        careerScore: obj ? obj.careerScore : '-',
+        channelScore: obj ? obj.channelScore : '-',
+        subscriberScore: obj ? obj.subscriberScore : '-',
+        excellentBonus: obj ? obj.excellentBonus : '-',
+        objectiveTotal: obj ? obj.objectiveTotal : '-',
         judge1: scoreAt(0),
         judge2: scoreAt(1),
         judge3: scoreAt(2),
         judge4: scoreAt(3),
         judge5: scoreAt(4),
-        contentAvg: r.contentAverage !== null ? Number(r.contentAverage.toFixed(1)) : '-',
         motivationAvg: r.motivationAverage !== null ? Number(r.motivationAverage.toFixed(1)) : '-',
+        contentAvg: r.contentAverage !== null ? Number(r.contentAverage.toFixed(1)) : '-',
         finalAvg: r.finalAverage !== null ? Number(r.finalAverage.toFixed(1)) : '-',
-        rank: r.rank !== null ? (r.isTied ? `공동 ${r.rank}위` : `${r.rank}위`) : '-',
+        combinedTotal: r.combinedTotal !== null ? Number(r.combinedTotal.toFixed(1)) : '-',
+        subjectiveRank:
+          r.subjectiveRank !== null ? (r.subjectiveIsTied ? `공동 ${r.subjectiveRank}위` : `${r.subjectiveRank}위`) : '-',
         completed: r.allCompleted ? '심사 완료' : `미완료 (${r.completedCount}/5)`,
       });
     }
@@ -2696,7 +2961,8 @@ app.get('/api/admin/export-excel', requireAuth, requireAdmin, async (_req, res) 
     const wsDetail = workbook.addWorksheet('심사위원별 상세 점수');
     const detailColumns: Array<{ header: string; key: string; width: number }> = [
       { header: '접수번호', key: 'receiptNumber', width: 16 },
-      { header: '지원자 이름', key: 'applicantName', width: 14 },
+      { header: '지원자 이름', key: 'applicantName', width: 16 },
+      { header: '객관적 합계(50)', key: 'objectiveTotal', width: 16 },
     ];
     for (let i = 0; i < 5; i++) {
       const label = judges[i] ? `${judges[i].name}(평가자${i + 1})` : `평가자 ${i + 1}`;
@@ -2704,9 +2970,10 @@ app.get('/api/admin/export-excel', requireAuth, requireAdmin, async (_req, res) 
       detailColumns.push({ header: `${label} 지원동기(20)`, key: `j${i}_m`, width: 18 });
       detailColumns.push({ header: `${label} 총점(50)`, key: `j${i}_t`, width: 16 });
     }
-    detailColumns.push({ header: '콘텐츠 평균', key: 'contentAvg', width: 14 });
-    detailColumns.push({ header: '지원동기 평균', key: 'motivationAvg', width: 14 });
-    detailColumns.push({ header: '최종 평균', key: 'finalAvg', width: 14 });
+    detailColumns.push({ header: '콘텐츠 평균(30)', key: 'contentAvg', width: 15 });
+    detailColumns.push({ header: '지원동기 평균(20)', key: 'motivationAvg', width: 16 });
+    detailColumns.push({ header: '주관적 평균(50)', key: 'finalAvg', width: 15 });
+    detailColumns.push({ header: '최종 합계(100)', key: 'combinedTotal', width: 15 });
     wsDetail.columns = detailColumns;
 
     const headerRow2 = wsDetail.getRow(1);
@@ -2717,6 +2984,7 @@ app.get('/api/admin/export-excel', requireAuth, requireAdmin, async (_req, res) 
       const obj: Record<string, string | number> = {
         receiptNumber: r.receiptNumber,
         applicantName: r.applicantName,
+        objectiveTotal: r.objectiveScore ? r.objectiveScore.objectiveTotal : '-',
       };
       for (let i = 0; i < 5; i++) {
         const cell = r.judgeScores[i];
@@ -2730,7 +2998,28 @@ app.get('/api/admin/export-excel', requireAuth, requireAdmin, async (_req, res) 
       obj.contentAvg = r.contentAverage !== null ? Number(r.contentAverage.toFixed(1)) : '-';
       obj.motivationAvg = r.motivationAverage !== null ? Number(r.motivationAverage.toFixed(1)) : '-';
       obj.finalAvg = r.finalAverage !== null ? Number(r.finalAverage.toFixed(1)) : '-';
+      obj.combinedTotal = r.combinedTotal !== null ? Number(r.combinedTotal.toFixed(1)) : '-';
       wsDetail.addRow(obj);
+    }
+
+    // Sheet 3: Full Objective Evaluation Table (from PDF)
+    const wsObj = workbook.addWorksheet('객관적 평가 배점표');
+    wsObj.columns = [
+      { header: '연번', key: 'seq', width: 10 },
+      { header: '이름', key: 'name', width: 20 },
+      { header: '①지역성(10점)', key: 'regionScore', width: 14 },
+      { header: '②활동경력(10점)', key: 'careerScore', width: 16 },
+      { header: '③SNS 운영채널 수(10점)', key: 'channelScore', width: 22 },
+      { header: '④SNS 구독자 수(15점)', key: 'subscriberScore', width: 20 },
+      { header: '⑤2026년 포천시 SNS 우수 서포터즈(5점)', key: 'excellentBonus', width: 32 },
+      { header: '객관적 평가 합계(50점)', key: 'objectiveTotal', width: 20 },
+    ];
+    const headerRow3 = wsObj.getRow(1);
+    headerRow3.font = { bold: true, color: { argb: 'FF0F172A' } };
+    headerRow3.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    headerRow3.alignment = { vertical: 'middle', horizontal: 'center' };
+    for (const e of objectiveSheet.entries) {
+      wsObj.addRow(e);
     }
 
     const buffer = await workbook.xlsx.writeBuffer();

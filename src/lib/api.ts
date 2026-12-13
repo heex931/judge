@@ -10,6 +10,8 @@ import type {
   JudgeApplicantDetail,
   JudgeApplicantListItem,
   JudgeEvaluation,
+  ObjectiveScoreEntry,
+  ObjectiveScoreSheetMeta,
   PdfDocType,
   SnsContent,
 } from '../types';
@@ -505,11 +507,53 @@ export async function resetJudgePassword(
 export async function fetchAdminResults(): Promise<{
   judges: Array<{ id: number; username: string; name: string; judgeOrder: number }>;
   rows: AdminResultRow[];
+  objectiveSheet: {
+    meta: ObjectiveScoreSheetMeta;
+    entries: ObjectiveScoreEntry[];
+  };
 }> {
   if ((await ensureRuntimeMode()) === 'local') {
     return localStore.fetchAdminResults();
   }
   return requestJson('/api/admin/results');
+}
+
+export async function saveObjectiveScoreSheet(payload: {
+  sourceName: string;
+  entries: ObjectiveScoreEntry[];
+}): Promise<{
+  ok: boolean;
+  objectiveSheet: { meta: ObjectiveScoreSheetMeta; entries: ObjectiveScoreEntry[] };
+}> {
+  if ((await ensureRuntimeMode()) === 'local') {
+    return localStore.saveObjectiveScoreSheet(payload);
+  }
+  return requestJson('/api/admin/objective-scores', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function upsertObjectiveScoreEntry(payload: {
+  seq?: number;
+  name: string;
+  regionScore: number;
+  careerScore: number;
+  channelScore: number;
+  subscriberScore: number;
+  excellentBonus: number;
+}): Promise<{
+  ok: boolean;
+  entry: ObjectiveScoreEntry;
+  objectiveSheet: { meta: ObjectiveScoreSheetMeta; entries: ObjectiveScoreEntry[] };
+}> {
+  if ((await ensureRuntimeMode()) === 'local') {
+    return localStore.upsertObjectiveScoreEntry(payload);
+  }
+  return requestJson('/api/admin/objective-scores/entry', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function adminUpdateEvaluation(payload: {

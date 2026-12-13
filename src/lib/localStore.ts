@@ -15,10 +15,18 @@ import type {
   JudgeApplicantDetail,
   JudgeApplicantListItem,
   JudgeEvaluation,
+  ObjectiveScoreEntry,
+  ObjectiveScoreSheetMeta,
   PdfDocType,
   SnsContent,
   UserRole,
 } from '../types';
+import {
+  DEFAULT_OBJECTIVE_SCORES,
+  DEFAULT_OBJECTIVE_SOURCE_NAME,
+  matchObjectiveScore,
+  normalizeApplicantNameKey,
+} from '../data/defaultObjectiveScores';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // IndexedDB-backed Standalone Engine (used automatically on static GitHub Pages)
@@ -80,6 +88,10 @@ interface LocalDbState {
   snsContents: SnsContent[];
   evaluations: LocalEvaluation[];
   history: EvaluationHistoryItem[];
+  objectiveSheet?: {
+    meta: ObjectiveScoreSheetMeta;
+    entries: ObjectiveScoreEntry[];
+  };
 }
 
 function emptyState(): LocalDbState {
@@ -380,11 +392,60 @@ function mergeUrlsIntoState(
   };
 }
 
+function getLocalObjectiveSheet(state: LocalDbState): {
+  meta: ObjectiveScoreSheetMeta;
+  entries: ObjectiveScoreEntry[];
+} {
+  if (state.objectiveSheet && state.objectiveSheet.entries.length > 0) {
+    return state.objectiveSheet;
+  }
+  return {
+    meta: {
+      sourceName: DEFAULT_OBJECTIVE_SOURCE_NAME,
+      updatedAt: null,
+      count: DEFAULT_OBJECTIVE_SCORES.length,
+    },
+    entries: DEFAULT_OBJECTIVE_SCORES,
+  };
+}
+
+function sanitizeLocalObjectiveEntry(
+  raw: Partial<ObjectiveScoreEntry>,
+  fallbackSeq: number
+): ObjectiveScoreEntry | null {
+  const name = String(raw.name ?? '').trim();
+  if (!name) return null;
+  const seqNum = Number(raw.seq);
+  const seq = Number.isInteger(seqNum) && seqNum > 0 ? seqNum : fallbackSeq;
+  const clamp = (v: unknown, max: number) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(max, Math.round(n)));
+  };
+  const regionScore = clamp(raw.regionScore, 10);
+  const careerScore = clamp(raw.careerScore, 10);
+  const channelScore = clamp(raw.channelScore, 10);
+  const subscriberScore = clamp(raw.subscriberScore, 15);
+  const excellentBonus = clamp(raw.excellentBonus, 5);
+  return {
+    seq,
+    name: name.slice(0, 80),
+    regionScore,
+    careerScore,
+    channelScore,
+    subscriberScore,
+    excellentBonus,
+    objectiveTotal: regionScore + careerScore + channelScore + subscriberScore + excellentBonus,
+  };
+}
+
 function computeLocalResultsMatrix(state: LocalDbState): {
   judges: Array<{ id: number; username: string; name: string; judgeOrder: number }>;
   rows: AdminResultRow[];
+  objectiveSheet: { meta: ObjectiveScoreSheetMeta; entries: ObjectiveScoreEntry[] };
 } {
   const judges = getActiveFiveJudges(state);
+  const objectiveSheet = getLocalObjectiveSheet(state);
   const applicants = [...state.applicants].sort(
     (a, b) => a.receiptNumber.localeCompare(b.receiptNumber) || a.id - b.id
   );
@@ -435,6 +496,14 @@ function computeLocalResultsMatrix(state: LocalDbState): {
       finalAverage = Number((sumT / 5).toFixed(1));
     }
 
+    const objectiveScore = matchObjectiveScore(app.name, app.receiptNumber, objectiveSheet.entries);
+    const exactCombinedSum =
+      allCompleted && exactSum !== null && objectiveScore !== null
+        ? objectiveScore.objectiveTotal * 5 + exactSum
+        : null;
+    const combinedTotal =
+      exactCombinedSum !== null ? Number((exactCombinedSum / 5).toFixed(1)) : null;
+
     return {
       applicantId: app.id,
       receiptNumber: app.receiptNumber,
@@ -446,33 +515,69 @@ function computeLocalResultsMatrix(state: LocalDbState): {
       contentAverage,
       motivationAverage,
       finalAverage,
+      objectiveScore,
+      combinedTotal,
+      subjectiveRank: null as number | null,
+      subjectiveIsTied: false,
+      combinedRank: null as number | null,
+      combinedIsTied: false,
       rank: null as number | null,
       isTied: false,
       _exactSum: exactSum,
+      _exactCombinedSum: exactCombinedSum,
     };
   });
 
-  const completedRows = rows
+  const subjRows = rows
     .filter((r) => r.allCompleted && r._exactSum !== null)
     .sort((a, b) => (b._exactSum ?? 0) - (a._exactSum ?? 0));
-
-  const freq = new Map<number, number>();
-  for (const r of completedRows) {
+  const subjFreq = new Map<number, number>();
+  for (const r of subjRows) {
     const s = r._exactSum as number;
-    freq.set(s, (freq.get(s) ?? 0) + 1);
+    subjFreq.set(s, (subjFreq.get(s) ?? 0) + 1);
   }
-
-  let currentRank = 0;
-  let prevSum: number | null = null;
-  completedRows.forEach((r, idx) => {
+  let curSubjRank = 0;
+  let prevSubj: number | null = null;
+  subjRows.forEach((r, idx) => {
     const s = r._exactSum as number;
-    if (prevSum === null || s < prevSum) {
-      currentRank = idx + 1;
-      prevSum = s;
+    if (prevSubj === null || s < prevSubj) {
+      curSubjRank = idx + 1;
+      prevSubj = s;
     }
-    r.rank = currentRank;
-    r.isTied = (freq.get(s) ?? 0) > 1;
+    r.subjectiveRank = curSubjRank;
+    r.subjectiveIsTied = (subjFreq.get(s) ?? 0) > 1;
   });
+
+  const combRows = rows
+    .filter((r) => r._exactCombinedSum !== null)
+    .sort((a, b) => (b._exactCombinedSum ?? 0) - (a._exactCombinedSum ?? 0));
+  const combFreq = new Map<number, number>();
+  for (const r of combRows) {
+    const s = r._exactCombinedSum as number;
+    combFreq.set(s, (combFreq.get(s) ?? 0) + 1);
+  }
+  let curCombRank = 0;
+  let prevComb: number | null = null;
+  combRows.forEach((r, idx) => {
+    const s = r._exactCombinedSum as number;
+    if (prevComb === null || s < prevComb) {
+      curCombRank = idx + 1;
+      prevComb = s;
+    }
+    r.combinedRank = curCombRank;
+    r.combinedIsTied = (combFreq.get(s) ?? 0) > 1;
+  });
+
+  const hasAnyCombined = combRows.length > 0;
+  for (const r of rows) {
+    if (hasAnyCombined) {
+      r.rank = r.combinedRank;
+      r.isTied = r.combinedIsTied;
+    } else {
+      r.rank = r.subjectiveRank;
+      r.isTied = r.subjectiveIsTied;
+    }
+  }
 
   const sorted = [...rows].sort((a, b) => {
     if (a.rank !== null && b.rank !== null) {
@@ -481,6 +586,9 @@ function computeLocalResultsMatrix(state: LocalDbState): {
     }
     if (a.rank !== null) return -1;
     if (b.rank !== null) return 1;
+    if (a.subjectiveRank !== null && b.subjectiveRank !== null && a.subjectiveRank !== b.subjectiveRank) {
+      return a.subjectiveRank - b.subjectiveRank;
+    }
     return a.receiptNumber.localeCompare(b.receiptNumber);
   });
 
@@ -491,7 +599,8 @@ function computeLocalResultsMatrix(state: LocalDbState): {
       name: j.name,
       judgeOrder: j.judgeOrder ?? idx + 1,
     })),
-    rows: sorted.map(({ _exactSum: _omit, ...rest }) => rest),
+    rows: sorted.map(({ _exactSum: _omit1, _exactCombinedSum: _omit2, ...rest }) => rest),
+    objectiveSheet,
   };
 }
 
@@ -1310,6 +1419,72 @@ export const localStore = {
     return computeLocalResultsMatrix(state);
   },
 
+  async saveObjectiveScoreSheet(payload: {
+    sourceName: string;
+    entries: ObjectiveScoreEntry[];
+  }): Promise<{ ok: boolean; objectiveSheet: { meta: ObjectiveScoreSheetMeta; entries: ObjectiveScoreEntry[] } }> {
+    requireLocalUser('admin');
+    const state = await readState();
+    const bySeq = new Map<number, ObjectiveScoreEntry>();
+    payload.entries.forEach((item, idx) => {
+      const clean = sanitizeLocalObjectiveEntry(item, idx + 1);
+      if (clean) bySeq.set(clean.seq, clean);
+    });
+    const entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    if (entries.length === 0) throw new Error('저장할 객관적 평가 점수가 없습니다.');
+    state.objectiveSheet = {
+      meta: {
+        sourceName: payload.sourceName.trim() || DEFAULT_OBJECTIVE_SOURCE_NAME,
+        updatedAt: nowTimestamp(),
+        count: entries.length,
+      },
+      entries,
+    };
+    await writeState(state);
+    return { ok: true, objectiveSheet: state.objectiveSheet };
+  },
+
+  async upsertObjectiveScoreEntry(payload: {
+    seq?: number;
+    name: string;
+    regionScore: number;
+    careerScore: number;
+    channelScore: number;
+    subscriberScore: number;
+    excellentBonus: number;
+  }): Promise<{
+    ok: boolean;
+    entry: ObjectiveScoreEntry;
+    objectiveSheet: { meta: ObjectiveScoreSheetMeta; entries: ObjectiveScoreEntry[] };
+  }> {
+    requireLocalUser('admin');
+    const state = await readState();
+    const current = getLocalObjectiveSheet(state);
+    const entries = [...current.entries];
+    const targetKey = normalizeApplicantNameKey(payload.name);
+    let idx = payload.seq ? entries.findIndex((e) => e.seq === payload.seq) : -1;
+    if (idx === -1) {
+      idx = entries.findIndex((e) => normalizeApplicantNameKey(e.name) === targetKey);
+    }
+    const maxSeq = entries.reduce((m, e) => Math.max(m, e.seq), 0);
+    const nextSeq = idx >= 0 ? entries[idx].seq : payload.seq || maxSeq + 1;
+    const clean = sanitizeLocalObjectiveEntry({ ...payload, seq: nextSeq }, nextSeq);
+    if (!clean) throw new Error('유효한 이름과 점수를 입력해 주세요.');
+    if (idx >= 0) entries[idx] = clean;
+    else entries.push(clean);
+    entries.sort((a, b) => a.seq - b.seq);
+    state.objectiveSheet = {
+      meta: {
+        sourceName: current.meta.sourceName,
+        updatedAt: nowTimestamp(),
+        count: entries.length,
+      },
+      entries,
+    };
+    await writeState(state);
+    return { ok: true, entry: clean, objectiveSheet: state.objectiveSheet };
+  },
+
   async adminUpdateEvaluation(payload: {
     applicantId: number;
     judgeId: number;
@@ -1392,20 +1567,28 @@ export const localStore = {
   async downloadResultsExcel(): Promise<void> {
     requireLocalUser('admin');
     const state = await readState();
-    const { judges, rows } = computeLocalResultsMatrix(state);
+    const { judges, rows, objectiveSheet } = computeLocalResultsMatrix(state);
 
     const summaryHeaders = [
+      '최종 순위(100점)',
       '접수번호',
       '지원자 이름',
+      '①지역성(10)',
+      '②활동경력(10)',
+      '③채널수(10)',
+      '④구독자수(15)',
+      '⑤우수서포터즈(5)',
+      '객관적 합계(50)',
       '평가자 1 점수',
       '평가자 2 점수',
       '평가자 3 점수',
       '평가자 4 점수',
       '평가자 5 점수',
-      '콘텐츠 제작 능력 평균',
-      '지원동기 및 활동계획 평균',
-      '최종 평균 점수',
-      '최종 순위',
+      '⑥자기소개서 평균(20)',
+      '⑦콘텐츠 평균(30)',
+      '주관적 평균(50)',
+      '최종 합계(100점)',
+      '주관적 순위(50점)',
       '심사 완료 여부',
     ];
     const summaryRows = rows.map((r) => {
@@ -1413,31 +1596,44 @@ export const localStore = {
         const c = r.judgeScores[i];
         return c && c.status === 'completed' && c.totalScore !== null ? c.totalScore : '-';
       };
+      const obj = r.objectiveScore;
       return [
+        r.combinedRank !== null ? (r.combinedIsTied ? `공동 ${r.combinedRank}위` : `${r.combinedRank}위`) : '-',
         r.receiptNumber,
         r.applicantName,
+        obj ? obj.regionScore : '-',
+        obj ? obj.careerScore : '-',
+        obj ? obj.channelScore : '-',
+        obj ? obj.subscriberScore : '-',
+        obj ? obj.excellentBonus : '-',
+        obj ? obj.objectiveTotal : '-',
         scoreAt(0),
         scoreAt(1),
         scoreAt(2),
         scoreAt(3),
         scoreAt(4),
-        r.contentAverage !== null ? Number(r.contentAverage.toFixed(1)) : '-',
         r.motivationAverage !== null ? Number(r.motivationAverage.toFixed(1)) : '-',
+        r.contentAverage !== null ? Number(r.contentAverage.toFixed(1)) : '-',
         r.finalAverage !== null ? Number(r.finalAverage.toFixed(1)) : '-',
-        r.rank !== null ? (r.isTied ? `공동 ${r.rank}위` : `${r.rank}위`) : '-',
+        r.combinedTotal !== null ? Number(r.combinedTotal.toFixed(1)) : '-',
+        r.subjectiveRank !== null ? (r.subjectiveIsTied ? `공동 ${r.subjectiveRank}위` : `${r.subjectiveRank}위`) : '-',
         r.allCompleted ? '심사 완료' : `미완료 (${r.completedCount}/5)`,
       ];
     });
 
-    const detailHeaders: string[] = ['접수번호', '지원자 이름'];
+    const detailHeaders: string[] = ['접수번호', '지원자 이름', '객관적 합계(50)'];
     for (let i = 0; i < 5; i++) {
       const lbl = judges[i] ? `${judges[i].name}(평가자${i + 1})` : `평가자 ${i + 1}`;
       detailHeaders.push(`${lbl} 콘텐츠(30)`, `${lbl} 지원동기(20)`, `${lbl} 총점(50)`);
     }
-    detailHeaders.push('콘텐츠 평균', '지원동기 평균', '최종 평균');
+    detailHeaders.push('콘텐츠 평균(30)', '지원동기 평균(20)', '주관적 평균(50)', '최종 합계(100)');
 
     const detailRows = rows.map((r) => {
-      const row: Array<string | number> = [r.receiptNumber, r.applicantName];
+      const row: Array<string | number> = [
+        r.receiptNumber,
+        r.applicantName,
+        r.objectiveScore ? r.objectiveScore.objectiveTotal : '-',
+      ];
       for (let i = 0; i < 5; i++) {
         const c = r.judgeScores[i];
         row.push(
@@ -1449,13 +1645,36 @@ export const localStore = {
       row.push(
         r.contentAverage !== null ? Number(r.contentAverage.toFixed(1)) : '-',
         r.motivationAverage !== null ? Number(r.motivationAverage.toFixed(1)) : '-',
-        r.finalAverage !== null ? Number(r.finalAverage.toFixed(1)) : '-'
+        r.finalAverage !== null ? Number(r.finalAverage.toFixed(1)) : '-',
+        r.combinedTotal !== null ? Number(r.combinedTotal.toFixed(1)) : '-'
       );
       return row;
     });
 
+    const objHeaders = [
+      '연번',
+      '이름',
+      '①지역성(10점)',
+      '②활동경력(10점)',
+      '③SNS 운영채널 수(10점)',
+      '④SNS 구독자 수(15점)',
+      '⑤2026년 포천시 SNS 우수 서포터즈(5점)',
+      '객관적 평가 합계(50점)',
+    ];
+    const objRows = objectiveSheet.entries.map((e) => [
+      e.seq,
+      e.name,
+      e.regionScore,
+      e.careerScore,
+      e.channelScore,
+      e.subscriberScore,
+      e.excellentBonus,
+      e.objectiveTotal,
+    ]);
+
     const sheet1Xml = buildWorksheetXml(summaryHeaders, summaryRows);
     const sheet2Xml = buildWorksheetXml(detailHeaders, detailRows);
+    const sheet3Xml = buildWorksheetXml(objHeaders, objRows);
 
     const blob = createStoredZip([
       {
@@ -1468,6 +1687,7 @@ export const localStore = {
           `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
           `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
           `<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+          `<Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
           `</Types>`,
       },
       {
@@ -1484,8 +1704,9 @@ export const localStore = {
           `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
           `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
           `<sheets>` +
-          `<sheet name="최종 심사 결과" sheetId="1" r:id="rId1"/>` +
+          `<sheet name="최종 심사 결과(100점)" sheetId="1" r:id="rId1"/>` +
           `<sheet name="심사위원별 상세 점수" sheetId="2" r:id="rId2"/>` +
+          `<sheet name="객관적 평가 배점표" sheetId="3" r:id="rId3"/>` +
           `</sheets></workbook>`,
       },
       {
@@ -1495,10 +1716,12 @@ export const localStore = {
           `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
           `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
           `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>` +
+          `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>` +
           `</Relationships>`,
       },
       { name: 'xl/worksheets/sheet1.xml', content: sheet1Xml },
       { name: 'xl/worksheets/sheet2.xml', content: sheet2Xml },
+      { name: 'xl/worksheets/sheet3.xml', content: sheet3Xml },
     ]);
 
     const objectUrl = URL.createObjectURL(blob);

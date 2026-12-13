@@ -132,6 +132,23 @@ export interface JudgeScoreCell {
   updatedAt: string | null;
 }
 
+export interface ObjectiveScoreEntry {
+  seq: number;
+  name: string;
+  regionScore: number;
+  careerScore: number;
+  channelScore: number;
+  subscriberScore: number;
+  excellentBonus: number;
+  objectiveTotal: number;
+}
+
+export interface ObjectiveScoreSheetMeta {
+  sourceName: string;
+  updatedAt: string | null;
+  count: number;
+}
+
 export interface AdminResultRow {
   applicantId: number;
   receiptNumber: string;
@@ -143,6 +160,12 @@ export interface AdminResultRow {
   contentAverage: number | null;
   motivationAverage: number | null;
   finalAverage: number | null;
+  objectiveScore: ObjectiveScoreEntry | null;
+  combinedTotal: number | null;
+  subjectiveRank: number | null;
+  subjectiveIsTied: boolean;
+  combinedRank: number | null;
+  combinedIsTied: boolean;
   rank: number | null;
   isTied: boolean;
 }
