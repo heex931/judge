@@ -29,7 +29,7 @@ import {
   DEFAULT_OBJECTIVE_SCORES,
   DEFAULT_OBJECTIVE_SOURCE_NAME,
   normalizeApplicantNameKey,
-} from '../data/defaultObjectiveScores';
+} from '../lib/defaultObjectiveScores';
 import type {
   AdminResultRow,
   EvaluationHistoryItem,
@@ -60,6 +60,42 @@ interface PendingPdfImport {
   fileName: string;
   entries: ObjectiveScoreEntry[];
   matchedCount: number;
+}
+
+function computeInterimScores(row: AdminResultRow | undefined, objectiveTotal: number | null) {
+  if (!row) {
+    return {
+      partialSubjAvg: null,
+      partialCombined: null,
+      partialMotivationAvg: null,
+      partialContentAvg: null,
+    };
+  }
+  const completedCells = row.judgeScores.filter(
+    (c) => c.status === 'completed' && c.totalScore !== null
+  );
+  if (completedCells.length === 0) {
+    return {
+      partialSubjAvg: null,
+      partialCombined: null,
+      partialMotivationAvg: null,
+      partialContentAvg: null,
+    };
+  }
+  const sumTotal = completedCells.reduce((acc, c) => acc + (c.totalScore ?? 0), 0);
+  const sumMot = completedCells.reduce((acc, c) => acc + (c.motivationScore ?? 0), 0);
+  const sumCon = completedCells.reduce((acc, c) => acc + (c.contentScore ?? 0), 0);
+  const partialSubjAvg = Math.round((sumTotal / completedCells.length) * 10) / 10;
+  const partialMotivationAvg = Math.round((sumMot / completedCells.length) * 10) / 10;
+  const partialContentAvg = Math.round((sumCon / completedCells.length) * 10) / 10;
+  const partialCombined =
+    objectiveTotal !== null ? Math.round((objectiveTotal + partialSubjAvg) * 10) / 10 : null;
+  return {
+    partialSubjAvg,
+    partialCombined,
+    partialMotivationAvg,
+    partialContentAvg,
+  };
 }
 
 export function AdminResultsView() {
@@ -794,6 +830,9 @@ export function AdminResultsView() {
                       const activeRank = rankMode === 'combined' ? row.combinedRank : row.subjectiveRank;
                       const activeTied = rankMode === 'combined' ? row.combinedIsTied : row.subjectiveIsTied;
                       const obj = row.objectiveScore;
+                      const interim = !row.allCompleted
+                        ? computeInterimScores(row, obj?.objectiveTotal ?? null)
+                        : null;
 
                       return (
                         <tr key={row.applicantId} className="hover:bg-slate-50/70">
@@ -932,16 +971,68 @@ export function AdminResultsView() {
                           })}
 
                           <td className="py-3 px-2.5 text-right font-mono text-xs text-slate-700 tabular-nums bg-slate-50/70 whitespace-nowrap">
-                            {row.motivationAverage !== null ? row.motivationAverage.toFixed(1) : '-'}
+                            {row.motivationAverage !== null ? (
+                              row.motivationAverage.toFixed(1)
+                            ) : interim && interim.partialMotivationAvg !== null ? (
+                              <span
+                                className="text-slate-400"
+                                title={`현재 완료된 ${row.completedCount}명 심사위원 기준 임시 평균`}
+                              >
+                                {interim.partialMotivationAvg.toFixed(1)}
+                              </span>
+                            ) : (
+                              '-'
+                            )}
                           </td>
                           <td className="py-3 px-2.5 text-right font-mono text-xs text-slate-700 tabular-nums bg-slate-50/70 whitespace-nowrap">
-                            {row.contentAverage !== null ? row.contentAverage.toFixed(1) : '-'}
+                            {row.contentAverage !== null ? (
+                              row.contentAverage.toFixed(1)
+                            ) : interim && interim.partialContentAvg !== null ? (
+                              <span
+                                className="text-slate-400"
+                                title={`현재 완료된 ${row.completedCount}명 심사위원 기준 임시 평균`}
+                              >
+                                {interim.partialContentAvg.toFixed(1)}
+                              </span>
+                            ) : (
+                              '-'
+                            )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums bg-slate-100/60 whitespace-nowrap">
-                            {row.finalAverage !== null ? row.finalAverage.toFixed(1) : '-'}
+                            {row.finalAverage !== null ? (
+                              row.finalAverage.toFixed(1)
+                            ) : interim && interim.partialSubjAvg !== null ? (
+                              <span
+                                className="inline-flex flex-col items-end"
+                                title={`현재 완료된 ${row.completedCount}명 심사위원 기준 임시 평균 (5인 완료 시 확정)`}
+                              >
+                                <span className="text-slate-500 font-medium">
+                                  {interim.partialSubjAvg.toFixed(1)}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  임시({row.completedCount}인)
+                                </span>
+                              </span>
+                            ) : (
+                              '-'
+                            )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono text-sm font-bold text-civic-950 tabular-nums bg-civic-50/60 whitespace-nowrap">
-                            {row.combinedTotal !== null ? row.combinedTotal.toFixed(1) : '-'}
+                            {row.combinedTotal !== null ? (
+                              row.combinedTotal.toFixed(1)
+                            ) : interim && interim.partialCombined !== null ? (
+                              <span
+                                className="inline-flex flex-col items-end"
+                                title={`객관적 ${obj?.objectiveTotal}점 + 현재 ${row.completedCount}인 임시 평균 ${interim.partialSubjAvg?.toFixed(1)}점 (5인 완료 시 확정)`}
+                              >
+                                <span className="text-civic-700 font-semibold text-xs">
+                                  {interim.partialCombined.toFixed(1)}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-400">진행 중</span>
+                              </span>
+                            ) : (
+                              '-'
+                            )}
                           </td>
                           <td className="py-3 px-3 text-right text-xs whitespace-nowrap">
                             {row.allCompleted ? (
@@ -961,7 +1052,7 @@ export function AdminResultsView() {
             )}
           </div>
           <p className="text-xs text-slate-500">
-            · 객관적 평가(50점)는 지원자 이름 기준으로 배점표와 자동 매칭되며, 셀을 클릭해 개별 점수를 바로 입력·수정할 수 있습니다. 주관적 평균(50점)은 5인 평가 완료 시 산술평균으로 산정되어 100점 만점 최종 순위에 즉시 반영됩니다.
+            · 객관적 평가(50점)는 PDF 배점표 기준으로 102명 전원 사전 입력·자동 매칭되며 셀을 클릭해 바로 수정할 수 있습니다. 심사 진행 중(1~4인 완료)에도 임시 주관적 평균과 진행 합계가 표시되며, 5인 평가 완료 시 100점 만점 최종 순위가 확정됩니다.
           </p>
         </div>
       ) : activeSubTab === 'objective' ? (
@@ -1024,6 +1115,16 @@ export function AdminResultsView() {
                       <th className="py-3 px-3 text-right whitespace-nowrap bg-amber-50/70 text-slate-900">
                         객관적 합계 (50)
                       </th>
+                      {[0, 1, 2, 3, 4].map((idx) => (
+                        <th key={idx} className="py-3 px-2.5 text-right whitespace-nowrap">
+                          <div>평가자 {idx + 1}</div>
+                          {judges[idx] && (
+                            <div className="text-[10px] font-normal text-slate-400">
+                              {judges[idx].name}
+                            </div>
+                          )}
+                        </th>
+                      ))}
                       <th className="py-3 px-3 text-right whitespace-nowrap bg-slate-100/70">
                         주관적 평균 (50)
                       </th>
@@ -1037,6 +1138,11 @@ export function AdminResultsView() {
                   <tbody className="divide-y divide-slate-200 text-xs">
                     {filteredObjectiveEntries.map((entry) => {
                       const matchedRow = resultByNameMap.get(normalizeApplicantNameKey(entry.name));
+                      const interim =
+                        matchedRow && !matchedRow.allCompleted
+                          ? computeInterimScores(matchedRow, entry.objectiveTotal)
+                          : null;
+
                       return (
                         <tr key={entry.seq} className="hover:bg-slate-50/70">
                           <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-500 whitespace-nowrap">
@@ -1067,15 +1173,88 @@ export function AdminResultsView() {
                           <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-slate-900 bg-amber-50/40 whitespace-nowrap">
                             {entry.objectiveTotal}
                           </td>
+                          {[0, 1, 2, 3, 4].map((idx) => {
+                            const cell = matchedRow?.judgeScores[idx];
+                            if (!matchedRow || !cell) {
+                              return (
+                                <td
+                                  key={idx}
+                                  className="py-2.5 px-2.5 text-right font-mono text-xs text-slate-300 whitespace-nowrap"
+                                >
+                                  -
+                                </td>
+                              );
+                            }
+                            return (
+                              <td key={cell.judgeId} className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => openScoreEdit(matchedRow, cell)}
+                                  title="클릭하여 심사위원 점수 확인 및 관리자 수정"
+                                  className="group inline-flex flex-col items-end hover:bg-civic-50 px-1.5 py-0.5 rounded transition-colors"
+                                >
+                                  <span
+                                    className={`font-mono text-xs tabular-nums flex items-center gap-1 ${
+                                      cell.status === 'completed'
+                                        ? 'font-semibold text-slate-900'
+                                        : cell.status === 'in_progress'
+                                        ? 'text-amber-700 font-medium'
+                                        : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {cell.status === 'completed' && cell.totalScore !== null
+                                      ? `${cell.totalScore}점`
+                                      : cell.status === 'in_progress'
+                                      ? '심사 중'
+                                      : '미심사'}
+                                    <Edit3 className="w-2.5 h-2.5 opacity-0 group-hover:opacity-70 text-civic-900" />
+                                  </span>
+                                  {cell.status === 'completed' &&
+                                    cell.contentScore !== null &&
+                                    cell.motivationScore !== null && (
+                                      <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                                        {cell.contentScore}+{cell.motivationScore}
+                                      </span>
+                                    )}
+                                </button>
+                              </td>
+                            );
+                          })}
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 bg-slate-50/70 whitespace-nowrap">
-                            {matchedRow?.finalAverage !== null && matchedRow?.finalAverage !== undefined
-                              ? matchedRow.finalAverage.toFixed(1)
-                              : '-'}
+                            {matchedRow?.finalAverage !== null && matchedRow?.finalAverage !== undefined ? (
+                              <span className="font-semibold text-slate-900">
+                                {matchedRow.finalAverage.toFixed(1)}
+                              </span>
+                            ) : interim && interim.partialSubjAvg !== null ? (
+                              <span
+                                className="inline-flex flex-col items-end"
+                                title={`현재 완료된 ${matchedRow?.completedCount}명 심사위원 기준 임시 평균`}
+                              >
+                                <span className="text-slate-500">{interim.partialSubjAvg.toFixed(1)}</span>
+                                <span className="text-[10px] text-slate-400">
+                                  임시({matchedRow?.completedCount}인)
+                                </span>
+                              </span>
+                            ) : (
+                              '-'
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-civic-950 bg-civic-50/50 whitespace-nowrap">
-                            {matchedRow?.combinedTotal !== null && matchedRow?.combinedTotal !== undefined
-                              ? matchedRow.combinedTotal.toFixed(1)
-                              : '-'}
+                            {matchedRow?.combinedTotal !== null && matchedRow?.combinedTotal !== undefined ? (
+                              matchedRow.combinedTotal.toFixed(1)
+                            ) : interim && interim.partialCombined !== null ? (
+                              <span
+                                className="inline-flex flex-col items-end"
+                                title={`객관적 ${entry.objectiveTotal}점 + 현재 ${matchedRow?.completedCount}인 임시 평균 ${interim.partialSubjAvg?.toFixed(1)}점`}
+                              >
+                                <span className="text-civic-700 font-semibold">
+                                  {interim.partialCombined.toFixed(1)}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-400">진행 중</span>
+                              </span>
+                            ) : (
+                              '-'
+                            )}
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap">
                             {matchedRow ? (
@@ -1115,6 +1294,9 @@ export function AdminResultsView() {
               </div>
             )}
           </div>
+          <p className="text-xs text-slate-500">
+            · 제10기 객관적 평가 배점표 102명 전원(50점 만점)이 기본 입력되어 있으며, 등록된 지원자와 이름 기준으로 자동 매칭되어 평가자 1~5의 심사위원 점수와 최종 합계(100점)를 함께 확인할 수 있습니다.
+          </p>
         </div>
       ) : (
         /* Audit History Table */

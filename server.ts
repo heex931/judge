@@ -14,7 +14,7 @@ import {
   DEFAULT_OBJECTIVE_SOURCE_NAME,
   matchObjectiveScore,
   normalizeApplicantNameKey,
-} from './src/data/defaultObjectiveScores';
+} from './src/lib/defaultObjectiveScores';
 import type { ObjectiveScoreEntry, ObjectiveScoreSheetMeta } from './src/types';
 
 const __filename = fileURLToPath(import.meta.url);

@@ -26,7 +26,7 @@ import {
   DEFAULT_OBJECTIVE_SOURCE_NAME,
   matchObjectiveScore,
   normalizeApplicantNameKey,
-} from '../data/defaultObjectiveScores';
+} from './defaultObjectiveScores';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // IndexedDB-backed Standalone Engine (used automatically on static GitHub Pages)
