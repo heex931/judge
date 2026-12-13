@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   History,
@@ -14,6 +14,8 @@ import {
   FileText,
   RotateCcw,
   Columns3,
+  Minus,
+  Plus,
 } from 'lucide-react';
 import {
   adminUpdateEvaluation,
@@ -98,9 +100,17 @@ function computeInterimScores(row: AdminResultRow | undefined, objectiveTotal: n
   };
 }
 
+function compareReceiptNumber(a: string, b: string): number {
+  return a.localeCompare(b, 'ko', { numeric: true, sensitivity: 'base' });
+}
+
+type SortMode = 'combined' | 'receipt' | 'subjective';
+type CompletionFilter = 'all' | 'selected' | 'completed' | 'incomplete';
+
 export function AdminResultsView() {
   const [activeSubTab, setActiveSubTab] = useState<'results' | 'objective' | 'history'>('results');
-  const [rankMode, setRankMode] = useState<'combined' | 'subjective'>('combined');
+  const [sortMode, setSortMode] = useState<SortMode>('combined');
+  const [selectionQuota, setSelectionQuota] = useState<number>(12);
   const [showObjectiveBreakdown, setShowObjectiveBreakdown] = useState(false);
 
   const [judges, setJudges] = useState<Array<{ id: number; username: string; name: string; judgeOrder: number }>>([]);
@@ -115,7 +125,7 @@ export function AdminResultsView() {
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [search, setSearch] = useState('');
-  const [completionFilter, setCompletionFilter] = useState<'all' | 'completed' | 'incomplete'>('all');
+  const [completionFilter, setCompletionFilter] = useState<CompletionFilter>('all');
   const [objectiveMatchFilter, setObjectiveMatchFilter] = useState<'all' | 'matched' | 'unmatched'>('all');
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
@@ -179,12 +189,129 @@ export function AdminResultsView() {
     return map;
   }, [rows]);
 
-  // Sort rows dynamically according to chosen ranking mode (100pt combined vs 50pt subjective)
+  const completedTotal = useMemo(() => rows.filter((r) => r.allCompleted).length, [rows]);
+  const inProgressTotal = useMemo(
+    () => rows.filter((r) => !r.allCompleted && r.completedCount > 0).length,
+    [rows]
+  );
+  const matchedObjectiveTotal = useMemo(
+    () => rows.filter((r) => r.objectiveScore !== null).length,
+    [rows]
+  );
+  const combinedReadyTotal = useMemo(
+    () => rows.filter((r) => r.combinedTotal !== null).length,
+    [rows]
+  );
+  const objectiveSheetMatchedCount = useMemo(
+    () => objectiveEntries.filter((e) => resultByNameMap.has(normalizeApplicantNameKey(e.name))).length,
+    [objectiveEntries, resultByNameMap]
+  );
+
+  // Precompute interim scores and selection cutline metadata (official 5-judge ranks when available, provisional preview otherwise)
+  const selectionAnalytics = useMemo(() => {
+    const interimMap = new Map<number, ReturnType<typeof computeInterimScores>>();
+    for (const r of rows) {
+      interimMap.set(r.applicantId, computeInterimScores(r, r.objectiveScore?.objectiveTotal ?? null));
+    }
+
+    const isOfficial = combinedReadyTotal > 0;
+    const rankMap = new Map<
+      number,
+      {
+        rank: number;
+        isTied: boolean;
+        score: number;
+        official: boolean;
+        tier: 'selected' | 'reserve' | 'outside';
+        reserveOrder: number | null;
+      }
+    >();
+
+    const candidates: Array<{ applicantId: number; score: number; official: boolean }> = [];
+    for (const r of rows) {
+      if (isOfficial) {
+        if (r.combinedTotal !== null) {
+          candidates.push({ applicantId: r.applicantId, score: r.combinedTotal, official: true });
+        }
+      } else {
+        const interim = interimMap.get(r.applicantId);
+        if (interim && interim.partialCombined !== null) {
+          candidates.push({ applicantId: r.applicantId, score: interim.partialCombined, official: false });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    const scoreCounts = new Map<number, number>();
+    for (const c of candidates) {
+      scoreCounts.set(c.score, (scoreCounts.get(c.score) ?? 0) + 1);
+    }
+
+    let prevScore: number | null = null;
+    let currentRank = 0;
+    let reserveIdx = 0;
+    let selectedCount = 0;
+    let reserveCount = 0;
+    let cutlineScore: number | null = null;
+    const topScore: number | null = candidates.length > 0 ? candidates[0].score : null;
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const c = candidates[idx];
+      if (prevScore === null || c.score !== prevScore) {
+        currentRank = idx + 1;
+        prevScore = c.score;
+      }
+      const isTied = (scoreCounts.get(c.score) ?? 0) > 1;
+      let tier: 'selected' | 'reserve' | 'outside' = 'outside';
+      let reserveOrder: number | null = null;
+      if (currentRank <= selectionQuota) {
+        tier = 'selected';
+        selectedCount += 1;
+        cutlineScore = c.score;
+      } else if (reserveIdx < 3) {
+        tier = 'reserve';
+        reserveIdx += 1;
+        reserveOrder = reserveIdx;
+        reserveCount += 1;
+      }
+      rankMap.set(c.applicantId, {
+        rank: currentRank,
+        isTied,
+        score: c.score,
+        official: c.official,
+        tier,
+        reserveOrder,
+      });
+    }
+
+    const hasBoundaryTie = selectedCount > selectionQuota;
+
+    return {
+      interimMap,
+      rankMap,
+      isOfficial,
+      selectedCount,
+      reserveCount,
+      cutlineScore,
+      topScore,
+      hasBoundaryTie,
+      rankedTotal: candidates.length,
+    };
+  }, [rows, combinedReadyTotal, selectionQuota]);
+
+  // Sort & filter rows dynamically according to chosen sortMode (100pt combined / receipt number / 50pt subjective)
   const displayedRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     const filtered = rows.filter((r) => {
-      if (completionFilter === 'completed' && !r.allCompleted) return false;
-      if (completionFilter === 'incomplete' && r.allCompleted) return false;
+      if (completionFilter === 'selected') {
+        const meta = selectionAnalytics.rankMap.get(r.applicantId);
+        if (!meta || (meta.tier !== 'selected' && meta.tier !== 'reserve')) return false;
+      } else if (completionFilter === 'completed' && !r.allCompleted) {
+        return false;
+      } else if (completionFilter === 'incomplete' && r.allCompleted) {
+        return false;
+      }
       if (!q) return true;
       return (
         r.applicantName.toLowerCase().includes(q) ||
@@ -193,23 +320,41 @@ export function AdminResultsView() {
     });
 
     return [...filtered].sort((a, b) => {
-      const rankA = rankMode === 'combined' ? a.combinedRank : a.subjectiveRank;
-      const rankB = rankMode === 'combined' ? b.combinedRank : b.subjectiveRank;
-      if (rankA !== null && rankB !== null) {
-        if (rankA !== rankB) return rankA - rankB;
-        return a.receiptNumber.localeCompare(b.receiptNumber);
+      if (sortMode === 'receipt') {
+        return compareReceiptNumber(a.receiptNumber, b.receiptNumber);
       }
-      if (rankA !== null) return -1;
-      if (rankB !== null) return 1;
 
-      if (rankMode === 'combined') {
-        const objA = a.objectiveScore?.objectiveTotal ?? -1;
-        const objB = b.objectiveScore?.objectiveTotal ?? -1;
-        if (objA !== objB) return objB - objA;
+      if (sortMode === 'subjective') {
+        if (a.subjectiveRank !== null && b.subjectiveRank !== null) {
+          if (a.subjectiveRank !== b.subjectiveRank) return a.subjectiveRank - b.subjectiveRank;
+          return compareReceiptNumber(a.receiptNumber, b.receiptNumber);
+        }
+        if (a.subjectiveRank !== null) return -1;
+        if (b.subjectiveRank !== null) return 1;
+        const intA = selectionAnalytics.interimMap.get(a.applicantId)?.partialSubjAvg ?? -1;
+        const intB = selectionAnalytics.interimMap.get(b.applicantId)?.partialSubjAvg ?? -1;
+        if (intA !== intB) return intB - intA;
+        return compareReceiptNumber(a.receiptNumber, b.receiptNumber);
       }
-      return a.receiptNumber.localeCompare(b.receiptNumber);
+
+      // sortMode === 'combined' (100pt total descending)
+      if (a.combinedRank !== null && b.combinedRank !== null) {
+        if (a.combinedRank !== b.combinedRank) return a.combinedRank - b.combinedRank;
+        return compareReceiptNumber(a.receiptNumber, b.receiptNumber);
+      }
+      if (a.combinedRank !== null) return -1;
+      if (b.combinedRank !== null) return 1;
+
+      const partA = selectionAnalytics.interimMap.get(a.applicantId)?.partialCombined ?? -1;
+      const partB = selectionAnalytics.interimMap.get(b.applicantId)?.partialCombined ?? -1;
+      if (partA !== partB) return partB - partA;
+
+      const objA = a.objectiveScore?.objectiveTotal ?? -1;
+      const objB = b.objectiveScore?.objectiveTotal ?? -1;
+      if (objA !== objB) return objB - objA;
+      return compareReceiptNumber(a.receiptNumber, b.receiptNumber);
     });
-  }, [rows, search, completionFilter, rankMode]);
+  }, [rows, search, completionFilter, sortMode, selectionAnalytics]);
 
   const filteredObjectiveEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -237,20 +382,6 @@ export function AdminResultsView() {
         h.changeReason.toLowerCase().includes(q)
     );
   }, [history, search]);
-
-  const completedTotal = useMemo(() => rows.filter((r) => r.allCompleted).length, [rows]);
-  const matchedObjectiveTotal = useMemo(
-    () => rows.filter((r) => r.objectiveScore !== null).length,
-    [rows]
-  );
-  const combinedReadyTotal = useMemo(
-    () => rows.filter((r) => r.combinedTotal !== null).length,
-    [rows]
-  );
-  const objectiveSheetMatchedCount = useMemo(
-    () => objectiveEntries.filter((e) => resultByNameMap.has(normalizeApplicantNameKey(e.name))).length,
-    [objectiveEntries, resultByNameMap]
-  );
 
   const handleExcelDownload = async () => {
     setBanner(null);
@@ -612,25 +743,36 @@ export function AdminResultsView() {
               <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-lg">
                 <button
                   type="button"
-                  onClick={() => setRankMode('combined')}
+                  onClick={() => setSortMode('combined')}
                   className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    rankMode === 'combined'
+                    sortMode === 'combined'
                       ? 'bg-white text-civic-950 shadow-xs font-semibold'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  종합 100점 기준
+                  종합 100점 순
                 </button>
                 <button
                   type="button"
-                  onClick={() => setRankMode('subjective')}
+                  onClick={() => setSortMode('receipt')}
                   className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    rankMode === 'subjective'
+                    sortMode === 'receipt'
                       ? 'bg-white text-slate-900 shadow-xs font-semibold'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  주관적 50점 기준
+                  지원번호 순
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSortMode('subjective')}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    sortMode === 'subjective'
+                      ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  주관적 50점 순
                 </button>
               </div>
 
@@ -638,6 +780,10 @@ export function AdminResultsView() {
                 {(
                   [
                     ['all', `전체 (${rows.length})`],
+                    [
+                      'selected',
+                      `선발·예비 (${selectionAnalytics.selectedCount + selectionAnalytics.reserveCount})`,
+                    ],
                     ['completed', `5인 완료 (${completedTotal})`],
                     ['incomplete', `미완료 (${rows.length - completedTotal})`],
                   ] as const
@@ -693,7 +839,7 @@ export function AdminResultsView() {
             onChange={(e) => setSearch(e.target.value)}
             placeholder={
               activeSubTab === 'results'
-                ? '접수번호 또는 지원자 이름 검색'
+                ? '지원번호 또는 지원자 이름 검색'
                 : activeSubTab === 'objective'
                 ? '연번 또는 이름 검색'
                 : '지원자, 평가자, 수정 사유 검색'
@@ -710,23 +856,125 @@ export function AdminResultsView() {
           <span className="text-sm">심사 집계 데이터를 불러오는 중입니다...</span>
         </div>
       ) : activeSubTab === 'results' ? (
-        <div className="space-y-3">
-          {/* Quiet Metadata Strip + Breakdown Toggle */}
+        <div className="space-y-4">
+          {/* 4-Column Executive Summary & Selection Cutline Strip */}
+          <div className="bg-white border border-slate-200 rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+            <div className="p-4 flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500">선발 인원 기준</span>
+                <div className="inline-flex items-center border border-slate-200 rounded-md overflow-hidden">
+                  <button
+                    type="button"
+                    aria-label="선발 인원 감소"
+                    onClick={() => setSelectionQuota((q) => Math.max(1, q - 1))}
+                    className="px-1.5 py-1 text-slate-600 hover:bg-slate-100 transition-colors"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <span className="px-2 py-0.5 text-xs font-mono font-semibold text-slate-900 tabular-nums border-x border-slate-200">
+                    {selectionQuota}명
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="선발 인원 증가"
+                    onClick={() => setSelectionQuota((q) => Math.min(100, q + 1))}
+                    className="px-1.5 py-1 text-slate-600 hover:bg-slate-100 transition-colors"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div className="text-lg font-bold text-emerald-800 font-mono tabular-nums">
+                  {selectionAnalytics.selectedCount}명
+                  <span className="text-xs font-sans font-medium text-slate-500 ml-1.5">
+                    {selectionAnalytics.isOfficial ? '선발권' : '예상 선발권'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+                  {selectionAnalytics.hasBoundaryTie ? (
+                    <span className="text-amber-700 font-medium">
+                      {selectionQuota}위 동점 포함 · 예비 {selectionAnalytics.reserveCount}명
+                    </span>
+                  ) : (
+                    <span>
+                      예비 후보 {selectionAnalytics.reserveCount}명 표시 (상위 {selectionQuota + 3}위)
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 flex flex-col justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500">
+                {selectionQuota}위 커트라인 (100점 만점)
+              </span>
+              <div>
+                <div className="text-lg font-bold text-civic-950 font-mono tabular-nums">
+                  {selectionAnalytics.cutlineScore !== null
+                    ? `${selectionAnalytics.cutlineScore.toFixed(1)}점`
+                    : '-'}
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+                  {selectionAnalytics.topScore !== null ? (
+                    <>
+                      최고{' '}
+                      <span className="font-mono font-semibold text-slate-700">
+                        {selectionAnalytics.topScore.toFixed(1)}점
+                      </span>
+                      {' · '}
+                      {selectionAnalytics.isOfficial ? '5인 완료 확정 기준' : '진행 중 임시 기준'}
+                    </>
+                  ) : (
+                    '심사위원 점수 입력 시 자동 산정'
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 flex flex-col justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500">주관적 평가 (심사위원 5인)</span>
+              <div>
+                <div className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                  {completedTotal}
+                  <span className="text-sm font-normal text-slate-400"> / {rows.length}명</span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+                  5인 완료 {completedTotal}명 · 진행 중 {inProgressTotal}명 · 미시작{' '}
+                  {Math.max(0, rows.length - completedTotal - inProgressTotal)}명
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 flex flex-col justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500">객관적 평가 (고정 50점)</span>
+              <div>
+                <div className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                  {matchedObjectiveTotal}
+                  <span className="text-sm font-normal text-slate-400"> / {rows.length}명</span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500 truncate" title={objectiveMeta.sourceName}>
+                  {objectiveMeta.sourceName} ({objectiveMeta.count}명)
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Quiet Secondary Controls Row */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500">
-            <div className="flex items-center flex-wrap gap-x-2 gap-y-1">
+            <div className="flex items-center flex-wrap gap-x-2.5 gap-y-1">
               <span>
-                연동 객관적 배점표:{' '}
-                <strong className="font-semibold text-slate-700">{objectiveMeta.sourceName}</strong> (
-                <span className="font-mono tabular-nums">{objectiveMeta.count}</span>명)
+                현재 정렬:{' '}
+                <strong className="font-semibold text-slate-800">
+                  {sortMode === 'combined'
+                    ? '종합 100점 높은 순 (객관적 50 + 주관적 평균 50)'
+                    : sortMode === 'receipt'
+                    ? '지원번호 오름차순'
+                    : '주관적 50점 평균 높은 순'}
+                </strong>
               </span>
               <span aria-hidden="true">·</span>
-              <span className="tabular-nums">
-                객관적 매칭 <strong className="font-mono text-slate-700">{matchedObjectiveTotal}/{rows.length}</strong>명
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">
-                100점 최종 산정 <strong className="font-mono text-civic-900">{combinedReadyTotal}/{rows.length}</strong>명
-              </span>
+              <span>객관적/심사위원 점수 셀을 클릭하면 바로 수정할 수 있습니다</span>
             </div>
 
             <div className="flex items-center gap-3 shrink-0">
@@ -759,291 +1007,439 @@ export function AdminResultsView() {
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                      <th className="py-3 px-3 text-center whitespace-nowrap">
-                        {rankMode === 'combined' ? '최종 순위' : '주관적 순위'}
-                        <div className="text-[10px] font-normal text-slate-400">
-                          {rankMode === 'combined' ? '(100점)' : '(50점)'}
-                        </div>
+                    {/* Tier 1: Clear Visual Score Grouping */}
+                    <tr className="border-b border-slate-200 text-[11px] font-semibold tracking-tight">
+                      <th
+                        colSpan={3}
+                        className="py-2 px-3 bg-slate-50 text-slate-600 border-r border-slate-200 whitespace-nowrap"
+                      >
+                        지원자 및 순위
                       </th>
-                      <th className="py-3 px-3 whitespace-nowrap">접수번호</th>
-                      <th className="py-3 px-3 whitespace-nowrap">지원자</th>
+                      <th
+                        colSpan={showObjectiveBreakdown ? 6 : 1}
+                        className="py-2 px-3 bg-amber-50/70 text-amber-950 text-right border-r border-slate-200 whitespace-nowrap"
+                      >
+                        객관적 평가 · 고정 50점
+                      </th>
+                      <th
+                        colSpan={6}
+                        className="py-2 px-3 bg-slate-100/80 text-slate-800 text-center border-r border-slate-200 whitespace-nowrap"
+                      >
+                        주관적 평가 · 심사위원 5인 개별 채점 (50점)
+                      </th>
+                      <th
+                        colSpan={2}
+                        className="py-2 px-3 bg-civic-50 text-civic-950 text-right whitespace-nowrap"
+                      >
+                        최종 결과 · 100점 만점 (선발 {selectionQuota}명 내외)
+                      </th>
+                    </tr>
+
+                    {/* Tier 2: Individual Columns */}
+                    <tr className="bg-slate-50/80 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                        {sortMode === 'subjective' ? '주관 순위' : '종합 순위'}
+                      </th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">지원번호</th>
+                      <th className="py-2.5 px-3 border-r border-slate-200 whitespace-nowrap">지원자</th>
                       {showObjectiveBreakdown && (
                         <>
-                          <th className="py-3 px-2.5 text-right whitespace-nowrap bg-amber-50/40">
-                            ①지역성
+                          <th className="py-2.5 px-2 text-right whitespace-nowrap bg-amber-50/40">
+                            ①지역
                             <div className="text-[10px] font-normal text-slate-400">(10)</div>
                           </th>
-                          <th className="py-3 px-2.5 text-right whitespace-nowrap bg-amber-50/40">
+                          <th className="py-2.5 px-2 text-right whitespace-nowrap bg-amber-50/40">
                             ②경력
                             <div className="text-[10px] font-normal text-slate-400">(10)</div>
                           </th>
-                          <th className="py-3 px-2.5 text-right whitespace-nowrap bg-amber-50/40">
+                          <th className="py-2.5 px-2 text-right whitespace-nowrap bg-amber-50/40">
                             ③채널
                             <div className="text-[10px] font-normal text-slate-400">(10)</div>
                           </th>
-                          <th className="py-3 px-2.5 text-right whitespace-nowrap bg-amber-50/40">
-                            ④구독자
+                          <th className="py-2.5 px-2 text-right whitespace-nowrap bg-amber-50/40">
+                            ④구독
                             <div className="text-[10px] font-normal text-slate-400">(15)</div>
                           </th>
-                          <th className="py-3 px-2.5 text-right whitespace-nowrap bg-amber-50/40">
+                          <th className="py-2.5 px-2 text-right whitespace-nowrap bg-amber-50/40">
                             ⑤우수
                             <div className="text-[10px] font-normal text-slate-400">(5)</div>
                           </th>
                         </>
                       )}
-                      <th className="py-3 px-3 text-right whitespace-nowrap bg-amber-50/70 text-slate-800">
-                        객관적 평가
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-amber-50/60 text-slate-800 border-r border-slate-200">
+                        객관 고정
                         <div className="text-[10px] font-normal text-slate-500">(50점)</div>
                       </th>
                       {[0, 1, 2, 3, 4].map((idx) => (
-                        <th key={idx} className="py-3 px-2.5 text-right whitespace-nowrap">
-                          <div>평가자 {idx + 1}</div>
+                        <th key={idx} className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                          <div>심사 {idx + 1}</div>
                           {judges[idx] && (
-                            <div className="text-[11px] font-normal text-slate-400">
+                            <div className="text-[10px] font-normal text-slate-400">
                               {judges[idx].name}
                             </div>
                           )}
                         </th>
                       ))}
-                      <th className="py-3 px-2.5 text-right whitespace-nowrap bg-slate-100/70">
-                        ⑥자기소개서
-                        <div className="text-[10px] font-normal text-slate-400">(20점)</div>
-                      </th>
-                      <th className="py-3 px-2.5 text-right whitespace-nowrap bg-slate-100/70">
-                        ⑦콘텐츠
-                        <div className="text-[10px] font-normal text-slate-400">(30점)</div>
-                      </th>
-                      <th className="py-3 px-3 text-right whitespace-nowrap bg-slate-100 text-slate-900">
-                        주관적 평균
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-slate-100/90 text-slate-900 border-r border-slate-200">
+                        주관 평균
                         <div className="text-[10px] font-normal text-slate-500">(50점)</div>
                       </th>
-                      <th className="py-3 px-3 text-right whitespace-nowrap bg-civic-50 text-civic-950">
-                        최종 합계
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-civic-50/80 text-civic-950">
+                        종합 합계
                         <div className="text-[10px] font-normal text-civic-700">(100점)</div>
                       </th>
-                      <th className="py-3 px-3 text-right whitespace-nowrap">완료 여부</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap bg-civic-50/40">
+                        선발·상태
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {displayedRows.map((row) => {
-                      const activeRank = rankMode === 'combined' ? row.combinedRank : row.subjectiveRank;
-                      const activeTied = rankMode === 'combined' ? row.combinedIsTied : row.subjectiveIsTied;
+                    {displayedRows.map((row, rowIdx) => {
                       const obj = row.objectiveScore;
-                      const interim = !row.allCompleted
-                        ? computeInterimScores(row, obj?.objectiveTotal ?? null)
+                      const interim = selectionAnalytics.interimMap.get(row.applicantId) ?? null;
+                      const rankMeta = selectionAnalytics.rankMap.get(row.applicantId) ?? null;
+
+                      const isSelected = rankMeta?.tier === 'selected';
+                      const isReserve = rankMeta?.tier === 'reserve';
+
+                      // Check if the cutline divider should render right AFTER this row (only in combined 100pt sort)
+                      const nextRow = displayedRows[rowIdx + 1];
+                      const nextRankMeta = nextRow
+                        ? selectionAnalytics.rankMap.get(nextRow.applicantId) ?? null
                         : null;
+                      const showCutlineAfter =
+                        sortMode === 'combined' &&
+                        isSelected &&
+                        nextRow !== undefined &&
+                        nextRankMeta?.tier !== 'selected';
+
+                      const displayRank =
+                        sortMode === 'subjective'
+                          ? row.subjectiveRank
+                          : row.combinedRank ?? (!selectionAnalytics.isOfficial ? rankMeta?.rank ?? null : null);
+                      const displayTied =
+                        sortMode === 'subjective'
+                          ? row.subjectiveIsTied
+                          : row.combinedRank !== null
+                          ? row.combinedIsTied
+                          : rankMeta?.isTied ?? false;
+                      const isProvisionalRank =
+                        sortMode !== 'subjective' && row.combinedRank === null && rankMeta !== null;
+
+                      const effectiveObj = obj?.objectiveTotal ?? 0;
+                      const effectiveSubj =
+                        row.finalAverage !== null
+                          ? row.finalAverage
+                          : interim?.partialSubjAvg ?? null;
+                      const effectiveCombined =
+                        row.combinedTotal !== null
+                          ? row.combinedTotal
+                          : interim?.partialCombined ?? null;
+                      const effectiveMot =
+                        row.motivationAverage !== null
+                          ? row.motivationAverage
+                          : interim?.partialMotivationAvg ?? null;
+                      const effectiveCon =
+                        row.contentAverage !== null
+                          ? row.contentAverage
+                          : interim?.partialContentAvg ?? null;
+
+                      const totalColSpan = (showObjectiveBreakdown ? 6 : 1) + 11;
 
                       return (
-                        <tr key={row.applicantId} className="hover:bg-slate-50/70">
-                          <td className="py-3 px-3 text-center font-mono text-xs font-bold tabular-nums whitespace-nowrap">
-                            {activeRank !== null ? (
-                              <span className={activeRank <= 3 ? 'text-civic-900' : 'text-slate-800'}>
-                                {activeTied ? `공동 ${activeRank}위` : `${activeRank}위`}
-                              </span>
-                            ) : (
-                              <span className="text-slate-400 font-normal">-</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                            {row.receiptNumber}
-                          </td>
-                          <td className="py-3 px-3 font-semibold text-slate-900 whitespace-nowrap">
-                            {row.applicantName}
-                          </td>
-
-                          {showObjectiveBreakdown && (
-                            <>
-                              <td className="py-3 px-2.5 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
-                                {obj ? obj.regionScore : '-'}
-                              </td>
-                              <td className="py-3 px-2.5 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
-                                {obj ? obj.careerScore : '-'}
-                              </td>
-                              <td className="py-3 px-2.5 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
-                                {obj ? obj.channelScore : '-'}
-                              </td>
-                              <td className="py-3 px-2.5 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
-                                {obj ? obj.subscriberScore : '-'}
-                              </td>
-                              <td className="py-3 px-2.5 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
-                                {obj ? (obj.excellentBonus > 0 ? `+${obj.excellentBonus}` : '0') : '-'}
-                              </td>
-                            </>
-                          )}
-
-                          <td className="py-3 px-3 text-right bg-amber-50/40 whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openObjectiveEdit(
-                                  obj
-                                    ? {
-                                        seq: obj.seq,
-                                        name: obj.name,
-                                        receiptNumber: row.receiptNumber,
-                                        regionScore: obj.regionScore,
-                                        careerScore: obj.careerScore,
-                                        channelScore: obj.channelScore,
-                                        subscriberScore: obj.subscriberScore,
-                                        excellentBonus: obj.excellentBonus,
-                                      }
-                                    : {
-                                        name: row.applicantName,
-                                        receiptNumber: row.receiptNumber,
-                                        regionScore: 0,
-                                        careerScore: 0,
-                                        channelScore: 0,
-                                        subscriberScore: 0,
-                                        excellentBonus: 0,
-                                      }
-                                )
-                              }
-                              title="클릭하여 객관적 평가 ①~⑤ 항목 확인 및 수정"
-                              className="group inline-flex flex-col items-end hover:bg-amber-100/60 px-2 py-1 rounded transition-colors"
-                            >
-                              {obj ? (
-                                <>
-                                  <span className="font-mono text-xs font-bold text-slate-900 tabular-nums flex items-center gap-1">
-                                    {obj.objectiveTotal}점
-                                    <Edit3 className="w-2.5 h-2.5 opacity-0 group-hover:opacity-70 text-civic-900" />
-                                  </span>
-                                  <span className="text-[10px] font-mono text-slate-500 tabular-nums">
-                                    {obj.regionScore}+{obj.careerScore}+{obj.channelScore}+{obj.subscriberScore}
-                                    {obj.excellentBonus > 0 ? `+${obj.excellentBonus}` : ''}
-                                  </span>
-                                </>
-                              ) : (
-                                <span className="font-mono text-xs text-amber-700 font-medium flex items-center gap-1">
-                                  미매칭 · 입력
-                                  <Edit3 className="w-2.5 h-2.5 opacity-70" />
-                                </span>
-                              )}
-                            </button>
-                          </td>
-
-                          {[0, 1, 2, 3, 4].map((idx) => {
-                            const cell = row.judgeScores[idx];
-                            if (!cell) {
-                              return (
-                                <td
-                                  key={idx}
-                                  className="py-3 px-2.5 text-right font-mono text-xs text-slate-300 whitespace-nowrap"
-                                >
-                                  미배정
-                                </td>
-                              );
+                        <Fragment key={row.applicantId}>
+                          <tr
+                            className={
+                              isSelected
+                                ? 'bg-emerald-50/40 hover:bg-emerald-50/70 transition-colors'
+                                : isReserve
+                                ? 'bg-amber-50/20 hover:bg-slate-50/80 transition-colors'
+                                : 'hover:bg-slate-50/70 transition-colors'
                             }
-                            return (
-                              <td key={cell.judgeId} className="py-3 px-2.5 text-right whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  onClick={() => openScoreEdit(row, cell)}
-                                  title="클릭하여 항목별 점수 확인 및 관리자 수정"
-                                  className="group inline-flex flex-col items-end hover:bg-civic-50 px-2 py-1 rounded transition-colors"
-                                >
+                          >
+                            {/* Rank */}
+                            <td className="py-3 px-3 text-center whitespace-nowrap">
+                              {displayRank !== null ? (
+                                <div className="inline-flex flex-col items-center leading-tight">
                                   <span
-                                    className={`font-mono text-xs tabular-nums flex items-center gap-1 ${
-                                      cell.status === 'completed'
-                                        ? 'font-semibold text-slate-900'
-                                        : cell.status === 'in_progress'
-                                        ? 'text-amber-700 font-medium'
-                                        : 'text-slate-400'
+                                    className={`font-mono text-xs font-bold tabular-nums ${
+                                      isProvisionalRank
+                                        ? 'text-slate-600'
+                                        : isSelected
+                                        ? 'text-emerald-800'
+                                        : isReserve
+                                        ? 'text-amber-800'
+                                        : 'text-slate-700'
                                     }`}
                                   >
-                                    {cell.status === 'completed' && cell.totalScore !== null
-                                      ? `${cell.totalScore}점`
-                                      : cell.status === 'in_progress'
-                                      ? '심사 중'
-                                      : '미심사'}
-                                    <Edit3 className="w-2.5 h-2.5 opacity-0 group-hover:opacity-70 text-civic-900" />
+                                    {isProvisionalRank ? '임시 ' : ''}
+                                    {displayTied ? `공동 ${displayRank}위` : `${displayRank}위`}
                                   </span>
-                                  {cell.status === 'completed' &&
-                                    cell.contentScore !== null &&
-                                    cell.motivationScore !== null && (
-                                      <span className="text-[10px] font-mono text-slate-400 tabular-nums">
-                                        {cell.contentScore}+{cell.motivationScore}
-                                      </span>
-                                    )}
-                                </button>
-                              </td>
-                            );
-                          })}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400 font-mono text-xs">-</span>
+                              )}
+                            </td>
 
-                          <td className="py-3 px-2.5 text-right font-mono text-xs text-slate-700 tabular-nums bg-slate-50/70 whitespace-nowrap">
-                            {row.motivationAverage !== null ? (
-                              row.motivationAverage.toFixed(1)
-                            ) : interim && interim.partialMotivationAvg !== null ? (
-                              <span
-                                className="text-slate-400"
-                                title={`현재 완료된 ${row.completedCount}명 심사위원 기준 임시 평균`}
-                              >
-                                {interim.partialMotivationAvg.toFixed(1)}
-                              </span>
-                            ) : (
-                              '-'
+                            {/* Receipt Number */}
+                            <td className="py-3 px-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                              {row.receiptNumber}
+                            </td>
+
+                            {/* Applicant Name */}
+                            <td className="py-3 px-3 font-semibold text-slate-900 border-r border-slate-200 whitespace-nowrap">
+                              {row.applicantName}
+                            </td>
+
+                            {/* Optional Objective Breakdown ①~⑤ */}
+                            {showObjectiveBreakdown && (
+                              <>
+                                <td className="py-3 px-2 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
+                                  {obj ? obj.regionScore : '-'}
+                                </td>
+                                <td className="py-3 px-2 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
+                                  {obj ? obj.careerScore : '-'}
+                                </td>
+                                <td className="py-3 px-2 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
+                                  {obj ? obj.channelScore : '-'}
+                                </td>
+                                <td className="py-3 px-2 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
+                                  {obj ? obj.subscriberScore : '-'}
+                                </td>
+                                <td className="py-3 px-2 text-right font-mono text-xs tabular-nums text-slate-700 bg-amber-50/20 whitespace-nowrap">
+                                  {obj ? (obj.excellentBonus > 0 ? `+${obj.excellentBonus}` : '0') : '-'}
+                                </td>
+                              </>
                             )}
-                          </td>
-                          <td className="py-3 px-2.5 text-right font-mono text-xs text-slate-700 tabular-nums bg-slate-50/70 whitespace-nowrap">
-                            {row.contentAverage !== null ? (
-                              row.contentAverage.toFixed(1)
-                            ) : interim && interim.partialContentAvg !== null ? (
-                              <span
-                                className="text-slate-400"
-                                title={`현재 완료된 ${row.completedCount}명 심사위원 기준 임시 평균`}
+
+                            {/* Fixed Objective 50pt Total */}
+                            <td className="py-3 px-3 text-right bg-amber-50/35 border-r border-slate-200 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openObjectiveEdit(
+                                    obj
+                                      ? {
+                                          seq: obj.seq,
+                                          name: obj.name,
+                                          receiptNumber: row.receiptNumber,
+                                          regionScore: obj.regionScore,
+                                          careerScore: obj.careerScore,
+                                          channelScore: obj.channelScore,
+                                          subscriberScore: obj.subscriberScore,
+                                          excellentBonus: obj.excellentBonus,
+                                        }
+                                      : {
+                                          name: row.applicantName,
+                                          receiptNumber: row.receiptNumber,
+                                          regionScore: 0,
+                                          careerScore: 0,
+                                          channelScore: 0,
+                                          subscriberScore: 0,
+                                          excellentBonus: 0,
+                                        }
+                                  )
+                                }
+                                title="클릭하여 객관적 평가 ①~⑤ 항목 확인 및 수정"
+                                className="group inline-flex flex-col items-end hover:bg-amber-100/60 px-2 py-0.5 rounded transition-colors"
                               >
-                                {interim.partialContentAvg.toFixed(1)}
-                              </span>
-                            ) : (
-                              '-'
-                            )}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums bg-slate-100/60 whitespace-nowrap">
-                            {row.finalAverage !== null ? (
-                              row.finalAverage.toFixed(1)
-                            ) : interim && interim.partialSubjAvg !== null ? (
-                              <span
-                                className="inline-flex flex-col items-end"
-                                title={`현재 완료된 ${row.completedCount}명 심사위원 기준 임시 평균 (5인 완료 시 확정)`}
-                              >
-                                <span className="text-slate-500 font-medium">
-                                  {interim.partialSubjAvg.toFixed(1)}
+                                {obj ? (
+                                  <>
+                                    <span className="font-mono text-xs font-bold text-slate-900 tabular-nums flex items-center gap-1">
+                                      {obj.objectiveTotal}
+                                      <span className="text-[10px] font-normal text-slate-400">/50</span>
+                                      <Edit3 className="w-2.5 h-2.5 opacity-0 group-hover:opacity-70 text-civic-900" />
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+                                      {obj.regionScore}+{obj.careerScore}+{obj.channelScore}+{obj.subscriberScore}
+                                      {obj.excellentBonus > 0 ? `+${obj.excellentBonus}` : ''}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="font-mono text-xs text-amber-700 font-medium flex items-center gap-1">
+                                    미매칭
+                                    <Edit3 className="w-2.5 h-2.5 opacity-70" />
+                                  </span>
+                                )}
+                              </button>
+                            </td>
+
+                            {/* 5 Individual Judges (50pt each) */}
+                            {[0, 1, 2, 3, 4].map((idx) => {
+                              const cell = row.judgeScores[idx];
+                              if (!cell) {
+                                return (
+                                  <td
+                                    key={idx}
+                                    className="py-3 px-2.5 text-right font-mono text-xs text-slate-300 whitespace-nowrap"
+                                  >
+                                    -
+                                  </td>
+                                );
+                              }
+                              return (
+                                <td key={cell.judgeId} className="py-3 px-2.5 text-right whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => openScoreEdit(row, cell)}
+                                    title="클릭하여 항목별 점수 확인 및 관리자 수정"
+                                    className="group inline-flex flex-col items-end hover:bg-civic-50 px-1.5 py-0.5 rounded transition-colors"
+                                  >
+                                    <span
+                                      className={`font-mono text-xs tabular-nums flex items-center gap-1 ${
+                                        cell.status === 'completed'
+                                          ? 'font-semibold text-slate-900'
+                                          : cell.status === 'in_progress'
+                                          ? 'text-amber-700 font-medium'
+                                          : 'text-slate-300'
+                                      }`}
+                                    >
+                                      {cell.status === 'completed' && cell.totalScore !== null
+                                        ? `${cell.totalScore}`
+                                        : cell.status === 'in_progress'
+                                        ? '진행'
+                                        : '-'}
+                                      <Edit3 className="w-2.5 h-2.5 opacity-0 group-hover:opacity-70 text-civic-900" />
+                                    </span>
+                                    {cell.status === 'completed' &&
+                                      cell.contentScore !== null &&
+                                      cell.motivationScore !== null && (
+                                        <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                                          {cell.contentScore}+{cell.motivationScore}
+                                        </span>
+                                      )}
+                                  </button>
+                                </td>
+                              );
+                            })}
+
+                            {/* Subjective Average (50pt) with compact sub-breakdown */}
+                            <td className="py-3 px-3 text-right bg-slate-50/90 border-r border-slate-200 whitespace-nowrap">
+                              {effectiveSubj !== null ? (
+                                <div
+                                  className="inline-flex flex-col items-end"
+                                  title={
+                                    row.allCompleted
+                                      ? `5인 평균 · 자기소개서 ${effectiveMot?.toFixed(1) ?? '-'} / 콘텐츠 ${effectiveCon?.toFixed(1) ?? '-'}`
+                                      : `현재 완료된 ${row.completedCount}명 기준 임시 평균 (5인 완료 시 확정)`
+                                  }
+                                >
+                                  <span
+                                    className={`font-mono text-xs tabular-nums ${
+                                      row.allCompleted
+                                        ? 'font-bold text-slate-900'
+                                        : 'font-medium text-slate-500'
+                                    }`}
+                                  >
+                                    {effectiveSubj.toFixed(1)}
+                                    <span className="text-[10px] font-normal text-slate-400">/50</span>
+                                  </span>
+                                  <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                                    {row.allCompleted
+                                      ? `콘 ${effectiveCon?.toFixed(1) ?? '-'}·소 ${effectiveMot?.toFixed(1) ?? '-'}`
+                                      : `임시 (${row.completedCount}인)`}
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="font-mono text-xs text-slate-300">-</span>
+                              )}
+                            </td>
+
+                            {/* Combined 100pt Total + Proportional Objective/Subjective Bar */}
+                            <td className="py-3 px-3 text-right bg-civic-50/45 whitespace-nowrap">
+                              {effectiveCombined !== null ? (
+                                <div className="inline-flex flex-col items-end gap-1">
+                                  <span
+                                    className={`font-mono tabular-nums leading-none ${
+                                      row.combinedTotal !== null
+                                        ? isSelected
+                                          ? 'text-sm font-bold text-emerald-900'
+                                          : 'text-sm font-bold text-civic-950'
+                                        : 'text-xs font-semibold text-civic-700'
+                                    }`}
+                                  >
+                                    {effectiveCombined.toFixed(1)}
+                                    <span className="text-[10px] font-normal text-slate-400 ml-0.5">점</span>
+                                  </span>
+                                  <svg
+                                    viewBox="0 0 100 6"
+                                    preserveAspectRatio="none"
+                                    className="w-20 h-1.5 rounded-full overflow-hidden bg-slate-200/80"
+                                    aria-label={`객관적 ${effectiveObj}점 + 주관적 ${effectiveSubj?.toFixed(1) ?? 0}점 = ${effectiveCombined.toFixed(1)}점`}
+                                  >
+                                    <title>{`객관적 ${effectiveObj}점 + 주관적 ${effectiveSubj?.toFixed(1) ?? 0}점 = ${effectiveCombined.toFixed(1)}점`}</title>
+                                    <rect
+                                      x="0"
+                                      y="0"
+                                      width={Math.min(50, Math.max(0, effectiveObj))}
+                                      height="6"
+                                      className="fill-amber-400"
+                                    />
+                                    <rect
+                                      x={Math.min(50, Math.max(0, effectiveObj))}
+                                      y="0"
+                                      width={Math.min(50, Math.max(0, effectiveSubj ?? 0))}
+                                      height="6"
+                                      className={isSelected ? 'fill-emerald-600' : 'fill-civic-800'}
+                                    />
+                                  </svg>
+                                </div>
+                              ) : (
+                                <span className="font-mono text-xs text-slate-300">-</span>
+                              )}
+                            </td>
+
+                            {/* Selection Status & Completion */}
+                            <td className="py-3 px-3 text-right text-xs whitespace-nowrap">
+                              <div className="inline-flex flex-col items-end leading-tight gap-0.5">
+                                {isSelected ? (
+                                  <span
+                                    className={`font-semibold ${
+                                      rankMeta?.official ? 'text-emerald-700' : 'text-civic-800'
+                                    }`}
+                                  >
+                                    {rankMeta?.official ? '선발권' : '예상 선발'}
+                                    {selectionAnalytics.hasBoundaryTie &&
+                                      rankMeta?.rank === selectionQuota && (
+                                        <span className="text-amber-700 font-medium"> · 동점</span>
+                                      )}
+                                  </span>
+                                ) : isReserve ? (
+                                  <span className="font-medium text-amber-700">
+                                    {rankMeta?.official ? '' : '예상 '}예비 {rankMeta?.reserveOrder}
+                                  </span>
+                                ) : row.allCompleted ? (
+                                  <span className="text-slate-500">선발권 외</span>
+                                ) : (
+                                  <span className="text-slate-400">집계 중</span>
+                                )}
+                                <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                                  {row.allCompleted ? '5/5 완료' : `${row.completedCount}/5 완료`}
                                 </span>
-                                <span className="text-[10px] font-normal text-slate-400">
-                                  임시({row.completedCount}인)
-                                </span>
-                              </span>
-                            ) : (
-                              '-'
-                            )}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono text-sm font-bold text-civic-950 tabular-nums bg-civic-50/60 whitespace-nowrap">
-                            {row.combinedTotal !== null ? (
-                              row.combinedTotal.toFixed(1)
-                            ) : interim && interim.partialCombined !== null ? (
-                              <span
-                                className="inline-flex flex-col items-end"
-                                title={`객관적 ${obj?.objectiveTotal}점 + 현재 ${row.completedCount}인 임시 평균 ${interim.partialSubjAvg?.toFixed(1)}점 (5인 완료 시 확정)`}
-                              >
-                                <span className="text-civic-700 font-semibold text-xs">
-                                  {interim.partialCombined.toFixed(1)}
-                                </span>
-                                <span className="text-[10px] font-normal text-slate-400">진행 중</span>
-                              </span>
-                            ) : (
-                              '-'
-                            )}
-                          </td>
-                          <td className="py-3 px-3 text-right text-xs whitespace-nowrap">
-                            {row.allCompleted ? (
-                              <span className="font-semibold text-emerald-700">심사 완료</span>
-                            ) : (
-                              <span className="text-slate-500 font-mono tabular-nums">
-                                미완료 ({row.completedCount}/5)
-                              </span>
-                            )}
-                          </td>
-                        </tr>
+                              </div>
+                            </td>
+                          </tr>
+
+                          {/* Selection Cutline Divider Row */}
+                          {showCutlineAfter && (
+                            <tr className="bg-emerald-50/90 border-y-2 border-emerald-500/60">
+                              <td colSpan={totalColSpan} className="py-2 px-4">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <span className="font-semibold text-emerald-900">
+                                    ▲ {selectionAnalytics.isOfficial ? '선발 기준선' : '임시 선발 기준선'} · 상위{' '}
+                                    {selectionQuota}명
+                                    {selectionAnalytics.hasBoundaryTie
+                                      ? ` (동점자 포함 ${selectionAnalytics.selectedCount}명)`
+                                      : ''}
+                                  </span>
+                                  <span className="font-mono tabular-nums text-emerald-800">
+                                    커트라인 {selectionAnalytics.cutlineScore?.toFixed(1) ?? '-'}점 · 아래부터 예비 후보
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       );
                     })}
                   </tbody>
@@ -1051,9 +1447,15 @@ export function AdminResultsView() {
               </div>
             )}
           </div>
-          <p className="text-xs text-slate-500">
-            · 객관적 평가(50점)는 PDF 배점표 기준으로 102명 전원 사전 입력·자동 매칭되며 셀을 클릭해 바로 수정할 수 있습니다. 심사 진행 중(1~4인 완료)에도 임시 주관적 평균과 진행 합계가 표시되며, 5인 평가 완료 시 100점 만점 최종 순위가 확정됩니다.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <span>
+              · 막대 색상 안내: <strong className="text-amber-600 font-medium">노란색</strong> = 객관적 고정(50점),{' '}
+              <strong className="text-emerald-700 font-medium">초록</strong>/<strong className="text-civic-800 font-medium">남색</strong> = 주관적 5인 평균(50점)
+            </span>
+            <span>
+              · 12명 내외 선발 인원은 상단 [- / +] 버튼으로 즉시 조정할 수 있습니다.
+            </span>
+          </div>
         </div>
       ) : activeSubTab === 'objective' ? (
         /* Full Objective Evaluation Table (from PDF) */
