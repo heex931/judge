@@ -59,6 +59,7 @@ export async function ensureRuntimeMode(): Promise<RuntimeMode> {
   modeDetectPromise = (async () => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 3500);
+    let serverErrorStatus: number | null = null;
     try {
       const res = await fetch(apiUrl('/api/health'), {
         method: 'GET',
@@ -75,12 +76,23 @@ export async function ensureRuntimeMode(): Promise<RuntimeMode> {
             return 'server';
           }
         }
+      } else if (res.status >= 500) {
+        serverErrorStatus = res.status;
       }
     } catch {
       // Unreachable or static host (e.g., GitHub Pages) -> fall back to browser-local IndexedDB mode
     } finally {
       window.clearTimeout(timer);
     }
+
+    if (serverErrorStatus !== null) {
+      modeDetectPromise = null;
+      throw new ApiError(
+        '서버에 일시적인 오류가 발생해 연결하지 못했습니다. 기존 데이터는 안전하게 보관 중이니 잠시 후 새로고침해 주세요.',
+        serverErrorStatus
+      );
+    }
+
     detectedMode = 'local';
     return 'local';
   })();

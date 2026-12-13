@@ -35,8 +35,13 @@ export function LoginView({ noticeMessage, onAuthenticated }: LoginViewProps) {
         setRuntimeMode(res.runtimeMode);
         setCheckingSetup(false);
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!active) return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : '서버 연결을 확인하지 못했습니다. 잠시 후 새로고침해 주세요.'
+        );
         setCheckingSetup(false);
       });
     return () => {
